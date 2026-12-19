@@ -72,6 +72,11 @@ Non ricostruisce i vecchi intervalli statistici di cinque minuti. Se manca la
 prova che Recorder abbia conteggiato l'aumento (per esempio nella prima base
 statistica o dopo la cancellazione della cronologia), il recupero resta pendente.
 
+Le correzioni automatiche possono richiedere più cicli. Dopo cinque secondi,
+al primo timeout di Recorder o durante la creazione di un backup, le operazioni
+in corso possono terminare e le altre vengono rinviate. Se una correzione resta
+in sospeso, quelle su sensori indipendenti possono proseguire nei cicli successivi.
+
 Gli attributi del sensore espongono `live_energy_wh`, `recovered_energy_wh`, `last_recovered_day`,
 `recovery_status` e `recovery_pending_statistics`. I nuovi journal restano nello
 storage dell'integrazione. I vecchi marcatori `plenitude_panels:recovery_audit_*`
