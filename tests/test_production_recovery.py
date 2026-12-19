@@ -99,7 +99,7 @@ def test_units_numbers_and_configuration():
     assert _entry_data({**settings, "pod": " it012345 ", "recovery_enabled": False})["pod"] == "IT012345"
 
 
-@pytest.mark.parametrize("day,count", [(date(2026, 3, 29), 92), (date(2026, 10, 25), 100)])
+@pytest.mark.parametrize("day,count", [(DAY, 96), (date(2026, 3, 29), 92), (date(2026, 10, 25), 100)])
 def test_dst_days(day, count):
     assert len(aggregate_intervals(payload(day, aware=True), day, ROME)) == count
 
@@ -467,4 +467,61 @@ def test_numeric_pending_history_sensor_and_queue(recorder):
         await recovery.async_correct_statistics()
         assert sensor.extra_state_attributes["recovery_pending_statistics"] == 0
         assert values(recorder)[END + 3600] == 100
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "empty", "zero", "invalid", "duplicate", "misaligned", "unit",
+    "outside", "bad_time", "ambiguous", "nanosecond", "comma_fraction",
+])
+def test_daily_validation_before_session_update(case):
+    from custom_components.plenitude_panels.api import PlenitudeApiError
+
+    async def run():
+        session = Mock()
+        day = date(2026, 10, 25) if case == "ambiguous" else DAY
+        data = payload(day)
+        rows = data["energyProducedConsumed"]
+        if case == "missing":
+            rows.pop()
+            rows[0]["timeUnit"] += ".000"
+        elif case == "empty":
+            rows.clear()
+        elif case == "outside":
+            rows[0]["timeUnit"] = "2026-11-01T00:00:00"
+        elif case == "bad_time":
+            rows[0]["timeUnit"] = "invalid"
+        elif case == "zero":
+            for row in rows:
+                row["energyProduced"] = 0
+        elif case == "invalid":
+            rows[0]["energyProduced"] = "invalid"
+        elif case == "duplicate":
+            rows[0] = rows[1]
+        elif case == "nanosecond":
+            rows[0]["timeUnit"] += ".000000001"
+        elif case == "comma_fraction":
+            rows[0]["timeUnit"] += ",0000001"
+        elif case == "misaligned":
+            rows[0]["timeUnit"] += ".500"
+        elif case == "unit":
+            data["measureUnit"] = "W"
+        session.request.return_value = response(data, cookies=["GAESA=new"])
+        api = PlenitudeApi(session, "GAESA=old", "a", "s")
+        if case not in ("missing", "empty", "zero"):
+            with pytest.raises(PlenitudeApiError):
+                await api.async_fetch_daily_production("POD", day)
+            assert not api.session_changed
+            return
+        entry = owner(None).entry
+        with patch("custom_components.plenitude_panels.recovery.Store"):
+            recovery = ProductionRecovery(None, entry, api)
+        recovery.store = SimpleNamespace(async_save=AsyncMock())
+        recovery.state["days"][DAY.isoformat()] = {
+            "samples": samples({"a": 0}), "powers": {"a": 400}, "done": False}
+        await recovery.async_sample([], END // 300 + 2, datetime.fromtimestamp(END + 600, UTC))
+        assert api.session_changed
+        assert not recovery.state["pending"]
+        assert not recovery.state["days"][DAY.isoformat()]["done"]
+        assert recovery.status == ("waiting_for_aggregate" if case == "zero" else "waiting_for_complete_data")
     asyncio.run(run())

@@ -66,7 +66,7 @@ def test_all_endpoints_use_identity_and_successful_cookie_rotation():
         session.request.side_effect = [
             response({"panels": [{"identifier": "one", "power": 400, "position": "Request Timeout / JWE scaduto"}]}),
             response({"panels": [{"identifier": "one", "production": 20}]}),
-            response({"energyProducedConsumed": []}),
+            response({"measureUnit": "Wh", "energyProducedConsumed": []}),
         ]
         api = PlenitudeApi(session, DATA["cookie"], "account", "supply", ua)
         await api.async_initialize_session()

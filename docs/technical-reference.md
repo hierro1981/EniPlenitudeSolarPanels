@@ -95,6 +95,12 @@ used for energy reporting.
 
 ## Missing-production recovery
 
+The client validates units, finite readings and unique local quarter-hour
+boundaries before accepting session changes. A well-formed partial or empty
+series may refresh the session. Allocation still requires a complete day
+(92, 96 or 100 quarters in Europe/Rome). Raw rows remain available to count
+negative samples in manual previews.
+
 With a POD configured and recovery enabled, the integration checks completed
 days once per hour, retaining the last seven days of live five-minute samples
 in Home Assistant storage across restarts. A live reading is assigned to the

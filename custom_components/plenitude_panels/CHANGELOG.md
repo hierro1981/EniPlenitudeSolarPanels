@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.3
+
+### Fixed
+
+- Check daily units, readings and local quarter-hour timestamps before accepting session updates. Keep incomplete days pending and retain negative sample counts for manual analysis.
+
 ## 0.12.2
 
 ### Fixed

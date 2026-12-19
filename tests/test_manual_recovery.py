@@ -713,3 +713,26 @@ def test_pending_collision_blocks_load_before_reconstruction(recovery, legacy):
         asyncio.run(recovery.async_load())
     assert stored == state and recovery.state == before
     recovery.store.async_save.assert_not_awaited()
+
+
+def test_daily_negative_samples_and_delayed_zero_day(recovery):
+    async def run():
+        hass = SimpleNamespace(config=SimpleNamespace(components=set()))
+        data = aggregate_payload()
+        data["measureUnit"] = "kWh"
+        data["energyProducedConsumed"][0]["energyProduced"] = "-0,5"
+        data["energyProducedConsumed"][48]["energyProduced"] = "0,09"
+        recovery.api.async_fetch_daily_production.return_value = data
+        panels = {"a": {"power": 0.4}}
+        with patch("custom_components.plenitude_panels.manual_recovery.dt_util.get_default_time_zone",
+                   return_value=ROME):
+            result = await async_analyze(hass, recovery, panels, DAY)
+            assert result["negative_api_samples"] == 1
+            assert sum(result["aggregate"].values()) == 90
+            data["energyProducedConsumed"][48]["energyProduced"] = 0
+            with pytest.raises(RecoveryError, match="aggregate_not_ready"):
+                await async_analyze(hass, recovery, panels, DAY)
+            repair = await async_analyze(hass, recovery, panels, DAY, allow_zero=True)
+            assert sum(repair["aggregate"].values()) == 0
+            assert repair["negative_api_samples"] == 1
+    asyncio.run(run())

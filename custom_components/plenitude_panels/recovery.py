@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
@@ -74,8 +75,10 @@ def day_bounds(day: date, zone) -> tuple[int, int]:
     )
 
 
-def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
-    """Validate a complete local day without silently accepting missing quarters."""
+def aggregate_intervals(
+    payload: dict, day: date, zone, *, require_complete: bool = True
+) -> dict[int, float]:
+    """Validate local quarters, requiring a full day for energy calculations."""
     factor = {"Wh": 1, "kWh": 1000}.get(payload.get("measureUnit"))
     rows = payload.get("energyProducedConsumed")
     if factor is None or not isinstance(rows, list):
@@ -86,7 +89,11 @@ def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
     for row in rows:
         if not isinstance(row, dict):
             raise TypeError("invalid quarter-hour row")
-        stamp = dt_util.parse_datetime(str(row.get("timeUnit", "")))
+        raw_stamp = str(row.get("timeUnit", ""))
+        # Datetime parsing can truncate nonzero digits beyond microsecond precision.
+        if re.search(r"[.,]0*[1-9]", raw_stamp):
+            raise ValueError("misaligned quarter-hour timestamp")
+        stamp = dt_util.parse_datetime(raw_stamp)
         energy = production(row.get("energyProduced"))
         if stamp is None or energy is None:
             raise ValueError("invalid quarter-hour timestamp or energy")
@@ -99,7 +106,7 @@ def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
         if timestamp not in expected or timestamp in result:
             raise ValueError("duplicate or misaligned quarter-hour timestamp")
         result[timestamp] = energy * factor
-    if set(result) != expected:
+    if require_complete and len(result) != len(expected):
         raise ValueError("aggregate day is incomplete")
     return result
 

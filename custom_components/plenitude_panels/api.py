@@ -177,7 +177,7 @@ class PlenitudeApi:
         return headers
 
     @staticmethod
-    def _validate_payload(endpoint: str, body: str, mime: str):
+    def _validate_payload(endpoint: str, body: str, mime: str, day: date | None):
         """Validate each endpoint before adopting any of its cookies."""
         try:
             payload = json.loads(body)
@@ -200,8 +200,12 @@ class PlenitudeApi:
                 raise PlenitudeApiError("Unexpected HTML during session initialization")
             return None
         if endpoint == "aggregate":
-            if not isinstance(payload, dict):
+            from homeassistant.util import dt as dt_util
+            from .recovery import aggregate_intervals
+
+            if not isinstance(payload, dict) or day is None:
                 raise PlenitudeApiError("Invalid aggregate production response")
+            aggregate_intervals(payload, day, dt_util.get_default_time_zone(), require_complete=False)
             return payload
         panels = payload.get("panels") if isinstance(payload, dict) else payload
         if endpoint == "details" and not isinstance(payload, dict):
@@ -221,7 +225,7 @@ class PlenitudeApi:
         return indexed
 
     async def _json_request(
-        self, method: str, url: str, endpoint: str, **kwargs: Any
+        self, method: str, url: str, endpoint: str, *, day: date | None = None, **kwargs: Any
     ) -> Any:
         """Classify status before reading a possibly incomplete error response."""
         try:
@@ -240,7 +244,7 @@ class PlenitudeApi:
                 if not 200 <= status < 300:
                     raise PlenitudeApiError(f"Plenitude returned HTTP {status}")
                 body = await response.text()
-                payload = self._validate_payload(endpoint, body, response.content_type)
+                payload = self._validate_payload(endpoint, body, response.content_type, day)
                 updates = self._set_cookie_updates(response)
         except (ValueError, LookupError, TypeError, OverflowError):
             raise PlenitudeApiError(f"Invalid Plenitude {endpoint} response") from None
@@ -320,7 +324,7 @@ class PlenitudeApi:
         for attempt in range(2):
             try:
                 return await self._json_request(
-                    "GET", url, "aggregate", params=params,
+                    "GET", url, "aggregate", day=day, params=params,
                     headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
                 )
             except PlenitudeAuthError:
