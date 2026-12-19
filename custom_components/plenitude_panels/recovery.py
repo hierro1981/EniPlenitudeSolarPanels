@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
@@ -23,6 +24,21 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def pending_key(record: dict) -> tuple[str, str, float]:
+    """Legacy records can retain a numeric panel even after JSON stringifies map keys."""
+    return str(record["panel"]), record["day"], record["target"]
+
+
+def pending_index(records, error="repair_undo_conflict"):
+    """Never collapse two independent rows onto one canonical ledger key."""
+    indexed = {pending_key(record): record for record in records}
+    if len(indexed) != len(records):
+        from .manual_recovery import RecoveryError
+
+        raise RecoveryError(error)
+    return indexed
 
 
 def number(value: Any) -> float | None:
@@ -59,8 +75,10 @@ def day_bounds(day: date, zone) -> tuple[int, int]:
     )
 
 
-def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
-    """Validate a complete local day without silently accepting missing quarters."""
+def aggregate_intervals(
+    payload: dict, day: date, zone, *, require_complete: bool = True
+) -> dict[int, float]:
+    """Validate local quarters, requiring a full day for energy calculations."""
     factor = {"Wh": 1, "kWh": 1000}.get(payload.get("measureUnit"))
     rows = payload.get("energyProducedConsumed")
     if factor is None or not isinstance(rows, list):
@@ -71,7 +89,11 @@ def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
     for row in rows:
         if not isinstance(row, dict):
             raise TypeError("invalid quarter-hour row")
-        stamp = dt_util.parse_datetime(str(row.get("timeUnit", "")))
+        raw_stamp = str(row.get("timeUnit", ""))
+        # Datetime parsing can truncate nonzero digits beyond microsecond precision.
+        if re.search(r"[.,]0*[1-9]", raw_stamp):
+            raise ValueError("misaligned quarter-hour timestamp")
+        stamp = dt_util.parse_datetime(raw_stamp)
         energy = production(row.get("energyProduced"))
         if stamp is None or energy is None:
             raise ValueError("invalid quarter-hour timestamp or energy")
@@ -84,7 +106,7 @@ def aggregate_intervals(payload: dict, day: date, zone) -> dict[int, float]:
         if timestamp not in expected or timestamp in result:
             raise ValueError("duplicate or misaligned quarter-hour timestamp")
         result[timestamp] = energy * factor
-    if set(result) != expected:
+    if require_complete and len(result) != len(expected):
         raise ValueError("aggregate day is incomplete")
     return result
 
@@ -148,12 +170,13 @@ class ProductionRecovery:
 
     async def async_load(self) -> None:
         if stored := await self.store.async_load():
+            pending_index(stored["pending"], "legacy_recovery_unknown")
             self.state = stored
         if "allocations" not in self.state:
             self.state["allocations"] = {}
             # Unfinished 0.7 recoveries still contain their original intervals.
             for record in self.state["pending"]:
-                self._remember_allocation(record["day"], record["panel"], record["intervals"])
+                self._remember_allocation(record["day"], str(record["panel"]), record["intervals"])
         pod = self.entry.data.get(CONF_POD, "")
         if self.state.get("pod") and pod and self.state["pod"] != pod:
             self.state["days"] = {}
@@ -279,7 +302,7 @@ class ProductionRecovery:
                 return
             self._repair_timeout_logged = False
         for record in list(self.state["pending"]):
-            entity_id = self.entities.get(record["panel"])
+            entity_id = self.entities.get(str(record["panel"]))
             if entity_id is None:
                 continue
             try:

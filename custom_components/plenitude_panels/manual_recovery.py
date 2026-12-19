@@ -9,7 +9,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_ACCOUNT_ID, CONF_POD, CONF_SUPPLY_ID, DOMAIN
-from .recovery import aggregate_intervals, number, production, reconstruct
+from .recovery import aggregate_intervals, number, reconstruct
 
 
 class RecoveryError(ValueError):
@@ -44,7 +44,7 @@ def _recorded_panels(recovery, day, panels, samples, aggregate, prior, history):
                           if stamp == marker_time), default=0)
             unapplied = sum(sum(record["intervals"].values())
                             for record in recovery.state["pending"]
-                            if record["day"] == day and record["panel"] == panel
+                            if record["day"] == day and str(record["panel"]) == panel
                             and marker < record["target"] - 1e-6)
             applied = max(0, prior.get(panel, {}).get("total", 0) - unapplied)
             original = history["daily"][panel] - applied
@@ -73,7 +73,7 @@ def _migrate_audits(recovery, audits):
             for stamp, target in audits.get(panel, [])
         }
         targets.update({record["target"]: record["day"] for record in recovery.state["pending"]
-                        if record["panel"] == panel})
+                        if str(record["panel"]) == panel})
         if not targets or abs(max(targets) - recovery.total(panel)) > 1e-6:
             raise RecoveryError("legacy_recovery_unknown")
         previous = 0.0
@@ -176,8 +176,9 @@ async def async_analyze(hass, recovery, panels, day: date, *, allow_zero=False) 
         "day": key, "pod": pod, "panels": deepcopy(panels), "powers": powers,
         "aggregate": aggregate, "prior": prior, "known": known,
         "recorded": recorded,
+        # Validation has already rejected non-numeric and non-finite readings.
         "negative_api_samples": sum(
-            production(row.get("energyProduced")) == 0 and number(row.get("energyProduced")) is None
+            number(row["energyProduced"]) is None
             for row in payload["energyProducedConsumed"]
         ),
         "suggested_panels": suggested_panels,

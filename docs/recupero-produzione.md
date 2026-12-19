@@ -29,6 +29,10 @@ Risposte aggregate incomplete o tutte a zero vengono ritentate nella finestra
 dei sette giorni. I timestamp ambigui nel cambio all'ora solare vengono rinviati;
 le giornate da 23/25 ore sono supportate se i timestamp identificano l'offset.
 
+Una serie valida ma incompleta può aggiornare la sessione. Quarti duplicati,
+fuori giornata o non allineati e unità diverse da Wh o kWh impediscono anche
+questo aggiornamento.
+
 ## Recupero manuale
 
 Apri **Impostazioni > Dispositivi e servizi > Plenitude Solar Panels >

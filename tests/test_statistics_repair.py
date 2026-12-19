@@ -377,3 +377,57 @@ def test_repair_wizard_requires_preview_and_explicit_confirmation(recorder):
         assert result["reason"] == "repair_completed"
         coordinator.async_repair_statistics.assert_awaited_once()
     asyncio.run(run())
+
+
+def test_numeric_pending_blocks_repair_and_survives_undo(recorder):
+    async def run():
+        pending = {**record(), "panel": 1}
+        entities = {"1": "sensor.panel_total"}
+        blocked = {**pending, "statistics_journal": {"steps": [{}]}}
+        with pytest.raises(RecoveryError, match="repair_pending"):
+            replacement_plan(analysis(recorder, pending=[blocked], entities=entities), ["1"])
+        recovery = owner(recorder, [pending])
+        plan = replacement_plan(analysis(recorder, pending=[pending], entities=entities), ["1"])
+        assert plan["acknowledgements"] == [pending]
+        await manual_repair.async_apply(recorder.hass, recovery, plan)
+        assert not recovery.state["pending"]
+        recovery.state = json.loads(json.dumps(recovery.state))
+        await manual_repair.async_undo(recorder.hass, recovery)
+        assert recovery.state["pending"] == [pending]
+        conflicting = {**pending, "panel": "1", "intervals": {str(QUARTER + 900): 90}}
+        for operation in (manual_repair._restore_pending, manual_repair._acknowledge):
+            with pytest.raises(RecoveryError, match="repair_undo_conflict"):
+                operation(recovery, [conflicting])
+            assert recovery.state["pending"] == [pending]
+        manual_repair._restore_pending(recovery, [{**pending, "panel": "1"}])
+        assert recovery.state["pending"] == [pending]
+        manual_repair._acknowledge(recovery, [{**pending, "panel": "1"}])
+        assert recovery.state["pending"] == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["new", "prepared", "applied", "undo_prepared"])
+def test_conflicting_pending_proof_blocks_journal_and_undo(recorder, phase):
+    async def run():
+        pending = {**record(), "panel": 1}
+        recovery = owner(recorder, [pending])
+        plan = replacement_plan(analysis(recorder, pending=[pending], entities={"1": "sensor.panel_total"}), ["1"])
+        plan["acknowledgements"] = [{**pending, "panel": "1", "created": pending["created"] + 300}]
+        if phase != "new":
+            backup = recovery.state["repair_backup"] = {"phase": phase, "plan": plan}
+            if phase == "undo_prepared":
+                backup["undo_journal"] = {"steps": []}
+            recovery.state = json.loads(json.dumps(recovery.state))
+        before = deepcopy(recovery.state)
+        with patch.object(manual_repair, "async_execute_journal") as execute:
+            with pytest.raises(RecoveryError, match="repair_undo_conflict"):
+                if phase == "new":
+                    await manual_repair.async_apply(recorder.hass, recovery, plan)
+                elif phase == "applied":
+                    await manual_repair.async_undo(recorder.hass, recovery)
+                else:
+                    await manual_repair.async_reconcile_journal(recorder.hass, recovery)
+            execute.assert_not_awaited()
+        recovery.store.async_save.assert_not_awaited()
+        assert recovery.state == before
+    asyncio.run(run())
