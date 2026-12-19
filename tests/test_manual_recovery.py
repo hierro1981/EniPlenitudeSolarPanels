@@ -665,3 +665,74 @@ def test_editing_automatic_missing_readings_preview_still_suggests_zero(analyze_
         assert set(defaults["panels"]) == {"a", "b"}
         assert defaults["known_energy_wh"] == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_numeric_pending_keeps_one_ledger_balance(recovery, legacy):
+    async def run():
+        day = DAY.isoformat()
+        intervals = {str(QUARTER): 40}
+        pending = {"panel": 1, "day": day, "intervals": intervals, "target": 40}
+        state = {"days": {}, "totals": {1: 40}, "last_days": {1: day}, "pending": [pending]}
+        ledger = {day: {"1": {"total": 40, "intervals": intervals}}}
+        if not legacy:
+            state["allocations"] = ledger
+        for _ in range(2):
+            recovery.store.async_load.return_value = json.loads(json.dumps(state))
+            await recovery.async_load()
+            assert recovery.state["allocations"] == ledger
+            assert recovery.total("1") == 40
+            assert recovery.state["pending"] == [pending]
+            _migrate_audits(recovery, {})
+            assert recovery.state["allocations"] == ledger
+            marker = datetime.combine(DAY, datetime.min.time(), UTC).timestamp()
+            for daily, audits in [(50, {}), (90, {"1": [(marker, 40)]})]:
+                result = _recorded_panels(recovery, day, ["1"], {}, {}, ledger[day],
+                                          {"daily": {"1": daily}, "audits": audits})
+                assert result["1"]["value"] == 50
+            state = recovery.state
+        state["allocations"] = {}
+        _migrate_audits(recovery, {"1": [(START - 86400, 10)]})
+        assert state["allocations"][day]["1"]["total"] == 30
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_pending_collision_blocks_load_before_reconstruction(recovery, legacy):
+    day = DAY.isoformat()
+    first = {"day": day, "panel": 1, "intervals": {str(QUARTER): 40}, "target": 40, "created": END}
+    other = {**first, "panel": "1", "intervals": {str(QUARTER + 900): 40}}
+    state = {"days": {}, "totals": {"1": 40}, "last_days": {"1": day}, "pending": [first, other]}
+    if not legacy:
+        state["allocations"] = {day: {"1": {"total": 40, "intervals": first["intervals"]}}}
+    stored = json.loads(json.dumps(state))
+    recovery.store.async_load.return_value = stored
+    before = deepcopy(recovery.state)
+    with pytest.raises(RecoveryError, match="legacy_recovery_unknown"):
+        asyncio.run(recovery.async_load())
+    assert stored == state and recovery.state == before
+    recovery.store.async_save.assert_not_awaited()
+
+
+def test_daily_negative_samples_and_delayed_zero_day(recovery):
+    async def run():
+        hass = SimpleNamespace(config=SimpleNamespace(components=set()))
+        data = aggregate_payload()
+        data["measureUnit"] = "kWh"
+        data["energyProducedConsumed"][0]["energyProduced"] = "-0,5"
+        data["energyProducedConsumed"][48]["energyProduced"] = "0,09"
+        recovery.api.async_fetch_daily_production.return_value = data
+        panels = {"a": {"power": 0.4}}
+        with patch("custom_components.plenitude_panels.manual_recovery.dt_util.get_default_time_zone",
+                   return_value=ROME):
+            result = await async_analyze(hass, recovery, panels, DAY)
+            assert result["negative_api_samples"] == 1
+            assert sum(result["aggregate"].values()) == 90
+            data["energyProducedConsumed"][48]["energyProduced"] = 0
+            with pytest.raises(RecoveryError, match="aggregate_not_ready"):
+                await async_analyze(hass, recovery, panels, DAY)
+            repair = await async_analyze(hass, recovery, panels, DAY, allow_zero=True)
+            assert sum(repair["aggregate"].values()) == 0
+            assert repair["negative_api_samples"] == 1
+    asyncio.run(run())

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.12.5
+
+### Fixed
+
+- Allow two scheduled retries after an HTTP 406 on an established entry. A clean cycle resets the count. Require authentication at setup or on the third unresolved refusal. Renew once on explicit expiry and retry a scheduled initialization transport timeout once.
+- Keep confirmed live readings during a recoverable historical refusal and defer remaining history until the next hourly check.
+
+## 0.12.4
+
+### Fixed
+
+- Publish live windows and automatic recoveries only after checking storage. Save the last five minutes and any allocation together at local midnight.
+
+## 0.12.3
+
+### Fixed
+
+- Check daily units, readings and local quarter-hour timestamps before accepting session updates. Keep incomplete days pending and retain negative sample counts for manual analysis.
+
+## 0.12.2
+
+### Fixed
+
+- Match numeric and textual panel IDs consistently across live readings, restored limits, recovery, repair and undo. Reject duplicate IDs and conflicting recovery evidence before applying changes.
+
+## 0.12.1
+
+### Fixed
+
+- Validate HTTP status and response data before accepting browser cookie changes. Preserve earlier valid updates across failures and omit cookie names from diagnostics.
+
 ## 0.12.0
 
 ### Changed

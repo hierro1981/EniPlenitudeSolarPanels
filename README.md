@@ -7,7 +7,7 @@ associati al proprio account Plenitude, tramite le API del portale My Eni.
 [![Licenza MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Apri in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=hierro1981&repository=EniPlenitudeSolarPanels&category=integration)
 
-**Versione nel repository: `0.12.0`** · [Changelog completo](custom_components/plenitude_panels/CHANGELOG.md) · [Release pubblicate](https://github.com/hierro1981/EniPlenitudeSolarPanels/releases)
+**Versione nel repository: `0.12.5`** · [Changelog completo](custom_components/plenitude_panels/CHANGELOG.md) · [Release pubblicate](https://github.com/hierro1981/EniPlenitudeSolarPanels/releases)
 
 **Progetto indipendente e non ufficiale**, non affiliato a Eni o Plenitude.
 Il servizio è basato sul cloud Plenitude: disponibilità, frequenza dei dati e
@@ -124,6 +124,13 @@ La sessione viene mantenuta all'avvio e ogni cinque minuti, anche con intervalli
 di lettura dei pannelli più lunghi. Questo non garantisce che il portale la
 mantenga valida indefinitamente. Quando viene richiesta una riautenticazione,
 effettua un nuovo login nel browser e aggiorna insieme Cookie e User-Agent.
+
+Dopo il primo aggiornamento riuscito, l'integrazione tollera due rifiuti HTTP 406
+e riprova ai normali intervalli di cinque minuti. Un ciclo riuscito azzera il
+conteggio. Al terzo rifiuto o in caso di rifiuto all'avvio o durante il rinnovo
+dopo una scadenza esplicita, occorre riautenticarsi. Se il rifiuto riguarda solo
+lo storico, le letture live confermate restano valide e lo storico attende il
+prossimo controllo orario.
 
 La sessione HTTP è isolata dall'archivio cookie condiviso di Home Assistant:
 solo l'integrazione applica gli aggiornamenti dei cookie delle risposte riuscite,

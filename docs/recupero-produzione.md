@@ -11,7 +11,9 @@ per le correzioni storiche. Il fuso orario di Home Assistant determina i giorni.
 Con **Recupera produzione mancante** abilitato, l'integrazione conserva sette
 giorni di campioni locali attraverso i riavvii e controlla le giornate concluse
 una volta all'ora. Ogni lettura live è attribuita ai cinque minuti precedenti,
-anche quando ricadono nel giorno precedente a mezzanotte.
+anche quando ricadono nel giorno precedente a mezzanotte. La lettura conta
+solo dopo la conferma del salvataggio. A mezzanotte il campione finale e
+l’eventuale recupero del giorno vengono salvati insieme.
 
 La procedura confronta i campioni con la produzione aggregata a quarti d'ora.
 Per pannelli senza letture positive nell'intera giornata sottrae la produzione
@@ -28,6 +30,10 @@ Intervalli mancanti o letture più lente di cinque minuti rinviano il recupero.
 Risposte aggregate incomplete o tutte a zero vengono ritentate nella finestra
 dei sette giorni. I timestamp ambigui nel cambio all'ora solare vengono rinviati;
 le giornate da 23/25 ore sono supportate se i timestamp identificano l'offset.
+
+Una serie valida ma incompleta può aggiornare la sessione. Quarti duplicati,
+fuori giornata o non allineati e unità diverse da Wh o kWh impediscono anche
+questo aggiornamento.
 
 ## Recupero manuale
 

@@ -68,7 +68,7 @@ def read_history(instance, entry_id, entities, day, zone, audit_panels=(), pendi
             if "power" in attrs:
                 powers[panel] = attrs["power"]
         for record in pending:
-            if record["panel"] != panel or record["day"] == day.isoformat() or record["created"] >= end:
+            if str(record["panel"]) != panel or record["day"] == day.isoformat() or record["created"] >= end:
                 continue
             marker = datetime.fromisoformat(record["day"]).replace(tzinfo=UTC).timestamp()
             if any(stamp == marker and target >= record["target"] - 1e-6 for stamp, target in audits.get(panel, [])):

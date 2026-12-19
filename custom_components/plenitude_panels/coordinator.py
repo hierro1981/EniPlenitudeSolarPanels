@@ -8,11 +8,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import PlenitudeApi, PlenitudeApiError, PlenitudeAuthError
+from .api import (
+    PlenitudeApi,
+    PlenitudeApiError,
+    PlenitudeAuthError,
+    PlenitudeInitTimeoutError,
+    PlenitudeSessionRejectedError,
+)
 from .const import (
     CONF_COOKIE,
     DEFAULT_POLL_INTERVAL,
@@ -44,6 +50,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.entry = entry
         self.api = api
         self._session_initialized = session_initialized
+        self._unresolved_refusals = 0
         self._panel_interval = timedelta(minutes=max(MIN_POLL_INTERVAL, poll_interval))
         self._last_panel_update: datetime | None = None
         self.sample_id: int | None = None
@@ -65,7 +72,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await async_analyze(self.hass, self.recovery, self.data or {}, day)
             finally:
-                await self._async_persist_session()
+                self.async_persist_session()
 
     async def async_apply_recovery(self, plan):
         """Apply the preview once and publish totals without adding a live sample."""
@@ -78,20 +85,16 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.async_set_updated_data(dict(self.data or {}))
             await self.recovery.async_correct_statistics()
 
-    async def _async_persist_session(self) -> None:
-        """Persist only newly refreshed session values, without reloading the entry."""
+    @callback
+    def async_persist_session(self) -> None:
+        """Persist a rotation only if the entry still has its original cookie."""
         if not self.api.session_changed:
             return
-        if self.entry.data.get(CONF_COOKIE) != self.api.session_source_cookie:
-            _LOGGER.debug("Discarding cookie update from a stale Plenitude session")
-            self.api.mark_session_persisted()
-            return
-        session_data = self.api.session_data
-        updated_data = {
-            **self.entry.data,
-            CONF_COOKIE: session_data[CONF_COOKIE],
-        }
-        self.hass.config_entries.async_update_entry(self.entry, data=updated_data)
+        current = self.entry.data.get(CONF_COOKIE)
+        if current == self.api.session_source_cookie and current != self.api.session_data[CONF_COOKIE]:
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, **self.api.session_data}
+            )
         self.api.mark_session_persisted()
 
     async def async_analyze_statistics(self, day):
@@ -102,7 +105,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await async_analyze(self.hass, self.recovery, self.data or {}, day)
             finally:
-                await self._async_persist_session()
+                self.async_persist_session()
 
     async def async_repair_statistics(self, plan):
         from .manual_recovery import RecoveryError
@@ -142,6 +145,12 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         async with self._operation_lock:
             return await self._async_update_locked()
 
+    def _record_refusal(self) -> None:
+        """Allow two scheduled retries after the first successful panel update."""
+        if self._last_panel_update is None or self._unresolved_refusals >= 2:
+            raise ConfigEntryAuthFailed("HTTP 406")
+        self._unresolved_refusals += 1
+
     async def _async_update_locked(self) -> dict[str, dict[str, Any]]:
         """Maintain the browser session and retrieve panel data when due."""
         now = datetime.now(UTC)
@@ -156,11 +165,16 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if self._session_initialized:
                 self._session_initialized = False
             else:
-                await self.api.async_initialize_session()
-                await self._async_persist_session()
+                try:
+                    await self.api.async_initialize_session()
+                except PlenitudeInitTimeoutError:
+                    if self._last_panel_update is None:
+                        raise
+                    await self.api.async_initialize_session()
 
             if not panel_refresh_due and self.data is not None:
                 await self.recovery.async_correct_statistics()
+                self._unresolved_refusals = 0
                 _LOGGER.debug("Plenitude session maintained; panel refresh is not due")
                 return self.data
 
@@ -169,11 +183,18 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             # The API reports energy for a five-minute window. This id makes a
             # repeated refresh in the same window safe for cumulative sensors.
             sample_id = int(now.timestamp() // 300)
-            await self.recovery.async_sample(panels, sample_id, now)
+            history_ok = await self.recovery.async_sample(
+                panels, sample_id, now, on_refusal=self._record_refusal,
+            )
             await self.recovery.async_correct_statistics()
             self._last_panel_update = now
             self.sample_id = sample_id
+            if history_ok:
+                self._unresolved_refusals = 0
             return {panel["identifier"]: panel for panel in panels}
+        except PlenitudeSessionRejectedError as err:
+            self._record_refusal()
+            raise UpdateFailed("HTTP 406, retrying at the next scheduled refresh") from err
         except PlenitudeAuthError as err:
             raise ConfigEntryAuthFailed from err
         except OSError as err:
@@ -189,4 +210,4 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         finally:
             # Keep a successful init or details rotation across a later request
             # failure, rather than waiting for the whole panel sequence to pass.
-            await self._async_persist_session()
+            self.async_persist_session()

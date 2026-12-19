@@ -27,6 +27,10 @@ class PlenitudeApiError(Exception):
     """Base exception for a Plenitude API error."""
 
 
+class PlenitudeInitTimeoutError(PlenitudeApiError):
+    """The browser session initialization request timed out."""
+
+
 class PlenitudeAuthError(PlenitudeApiError):
     """Raised when Plenitude credentials are invalid or expired."""
 
@@ -53,7 +57,6 @@ class PlenitudeApi:
         if "\r" in user_agent or "\n" in user_agent:
             raise PlenitudeApiError("User-Agent must be a single header value")
         self._user_agent = user_agent.strip() or DEFAULT_USER_AGENT
-        self._session_changed = False
         self._session_source_cookie: str | None = None
 
     @property
@@ -66,11 +69,10 @@ class PlenitudeApi:
     @property
     def session_changed(self) -> bool:
         """Whether a renewed session still needs persistence."""
-        return self._session_changed
+        return self._session_source_cookie is not None
 
     def mark_session_persisted(self) -> None:
         """Mark the in-memory credentials as persisted."""
-        self._session_changed = False
         self._session_source_cookie = None
 
     @property
@@ -112,15 +114,13 @@ class PlenitudeApi:
     @classmethod
     def _set_cookie_updates(
         cls, response: aiohttp.ClientResponse
-    ) -> tuple[dict[str, str | None], int]:
+    ) -> dict[str, str | None]:
         """Read raw Set-Cookie headers without rejecting nonstandard Expires dates."""
         updates: dict[str, str | None] = {}
-        parse_failures = 0
         for header in response.headers.getall("Set-Cookie", []):
             pair, _, attributes_text = header.partition(";")
             name, separator, value = pair.strip().partition("=")
             if not separator or not name:
-                parse_failures += 1
                 continue
             attributes: dict[str, str] = {}
             for attribute in attributes_text.split(";"):
@@ -130,48 +130,16 @@ class PlenitudeApi:
                         attribute_value if attribute_separator else ""
                     )
             updates[name] = None if cls._cookie_is_deleted(attributes) else value
-        return updates, parse_failures
-
-    def _log_cookie_response(
-        self,
-        endpoint: str,
-        response: aiohttp.ClientResponse,
-        updates: dict[str, str | None],
-        parse_failures: int,
-    ) -> None:
-        """Log safe cookie-change metadata for successful and failed requests."""
-        changed = sorted(updates)
-        removed = sorted(name for name, value in updates.items() if value is None)
-        _LOGGER.debug(
-            "Plenitude %s response: HTTP %s, Set-Cookie names: %s, "
-            "parsed cookie names: %s, removed cookie names: %s, parse failures: %s",
-            endpoint,
-            response.status,
-            self._set_cookie_names(response),
-            changed,
-            removed,
-            parse_failures,
-        )
+        return updates
 
     def _apply_cookie_updates(self, updates: dict[str, str | None]) -> None:
         """Apply browser cookie changes while retaining the original persistence guard."""
         updated_cookie = self._merge_cookies(self._cookie, updates)
         if updated_cookie == self._cookie:
             return
-        if not self._session_changed:
+        if not self.session_changed:
             self._session_source_cookie = self._cookie
         self._cookie = updated_cookie
-        self._session_changed = True
-
-    @staticmethod
-    def _set_cookie_names(response: aiohttp.ClientResponse) -> list[str]:
-        """Return Set-Cookie names without exposing their sensitive values."""
-        names = []
-        for header in response.headers.getall("Set-Cookie", []):
-            name, separator, _ = header.split(";", 1)[0].partition("=")
-            if separator:
-                names.append(name)
-        return names
 
     @staticmethod
     def _log_hash() -> str:
@@ -212,86 +180,94 @@ class PlenitudeApi:
                     break
         return headers
 
-    def _check_session_response(
-        self, endpoint: str, response: aiohttp.ClientResponse, body: str
-    ) -> None:
-        """Diagnose rejected requests without logging credentials or response bodies."""
-        if response.status == 406:
-            _LOGGER.warning(
-                "Plenitude %s rejected the request: HTTP 406, content type: %s, "
-                "Set-Cookie names: %s. Cookie expiry is not confirmed; verify Cookie "
-                "and User-Agent from the same browser session. Server protection "
-                "may also reject the client",
-                endpoint, response.content_type, self._set_cookie_names(response),
-            )
-            raise PlenitudeSessionRejectedError("Plenitude rejected the browser request (HTTP 406)")
-        if self._is_session_error(response.status, body):
-            raise PlenitudeAuthError("Plenitude session rejected")
+    @staticmethod
+    def _validate_payload(endpoint: str, body: str, mime: str, day: date | None):
+        """Validate each endpoint before adopting any of its cookies."""
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            # Some expiry responses are plain text despite a JSON content type.
+            if body and (mime == "application/json" or mime.endswith("+json")) and body.strip().lower() != "jwe scaduto":
+                raise
+            payload = body
+        # Explicit expiry wins across both provider fields. Ignore panel labels.
+        fields = (payload.get("error"), payload.get("message")) if isinstance(payload, dict) else (payload,)
+        messages = [field.lower() for field in fields if isinstance(field, str)]
+        if any("jwe scaduto" in message for message in messages):
+            raise PlenitudeAuthError("Plenitude session expired")
+        if any("request timeout" in message for message in messages):
+            raise PlenitudeApiError("Plenitude reported a request timeout")
+        if endpoint == "init":
+            if isinstance(payload, str) and re.search(
+                r"<(?:!doctype\s+html|[a-z][a-z0-9-]*)(?=[\s/>])[^>]*>", payload, re.I
+            ):
+                raise PlenitudeApiError("Unexpected HTML during session initialization")
+            return None
+        if endpoint == "aggregate":
+            from homeassistant.util import dt as dt_util
+            from .recovery import aggregate_intervals
+
+            if not isinstance(payload, dict) or day is None:
+                raise PlenitudeApiError("Invalid aggregate production response")
+            aggregate_intervals(payload, day, dt_util.get_default_time_zone(), require_complete=False)
+            return payload
+        panels = payload.get("panels") if isinstance(payload, dict) else payload
+        if endpoint == "details" and not isinstance(payload, dict):
+            raise PlenitudeApiError("Invalid panel details")
+        if not isinstance(panels, list):
+            raise PlenitudeApiError("Missing panel list")
+        # Keep the original value for the wire, index both lists by their Store key.
+        indexed = {}
+        for panel in panels:
+            identifier = panel.get("identifier") if isinstance(panel, dict) else None
+            if type(identifier) not in (str, int) or not identifier or not str(identifier).strip():
+                raise PlenitudeApiError("Invalid panel identifier")
+            key = str(identifier)
+            if key in indexed:
+                raise PlenitudeApiError("Duplicate panel identifier")
+            indexed[key] = panel
+        return indexed
 
     async def _json_request(
-        self, method: str, url: str, endpoint: str, **kwargs: Any
+        self, method: str, url: str, endpoint: str, *, day: date | None = None, **kwargs: Any
     ) -> Any:
+        """Classify status before reading a possibly incomplete error response."""
         try:
-            async with self._session.request(
-                method,
-                url,
-                timeout=aiohttp.ClientTimeout(total=30),
-                **kwargs,
-            ) as response:
+            kwargs.update(timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False)
+            request = (
+                self._session.get(url, **kwargs) if endpoint == "init"
+                else self._session.request(method, url, **kwargs)
+            )
+            async with request as response:
+                status = response.status
+                if status in (401, 403):
+                    raise PlenitudeAuthError("Plenitude session rejected")
+                if status == 406:
+                    _LOGGER.warning("Plenitude %s rejected the request (HTTP 406)", endpoint)
+                    raise PlenitudeSessionRejectedError("Plenitude rejected the browser request (HTTP 406)")
+                if not 200 <= status < 300:
+                    raise PlenitudeApiError(f"Plenitude returned HTTP {status}")
                 body = await response.text()
-                updates, parse_failures = self._set_cookie_updates(response)
-                self._log_cookie_response(endpoint, response, updates, parse_failures)
-                self._check_session_response(endpoint, response, body)
-                if response.status >= 400:
-                    raise PlenitudeApiError(f"Plenitude returned HTTP {response.status}")
-                self._apply_cookie_updates(updates)
-                try:
-                    return json.loads(body)
-                except ValueError as err:
-                    raise PlenitudeApiError("Plenitude returned invalid JSON") from err
-        except aiohttp.ClientError as err:
-            raise PlenitudeApiError("Unable to connect to Plenitude") from err
-        except TimeoutError as err:
-            raise PlenitudeApiError(f"Plenitude {endpoint} request timed out") from err
-
-    @staticmethod
-    def _is_session_error(status: int, body: str) -> bool:
-        """Identify the session-expiry responses returned by the portal."""
-        return status in (401, 403, 406) or any(
-            marker in body.lower() for marker in ("jwe scaduto", "request timeout")
-        )
+                payload = self._validate_payload(endpoint, body, response.content_type, day)
+                updates = self._set_cookie_updates(response)
+        except (ValueError, LookupError, TypeError, OverflowError):
+            raise PlenitudeApiError(f"Invalid Plenitude {endpoint} response") from None
+        except TimeoutError:
+            if endpoint == "init":
+                raise PlenitudeInitTimeoutError("Plenitude init request timed out") from None
+            raise PlenitudeApiError(f"Plenitude {endpoint} request timed out") from None
+        except aiohttp.ClientError:
+            raise PlenitudeApiError(f"Unable to read Plenitude {endpoint} response") from None
+        if updates:
+            self._apply_cookie_updates(updates)
+        return payload
 
     async def async_initialize_session(self) -> None:
         """Apply cookie updates from c360/init using the active browser session."""
-        log_hash = self._log_hash()
-        url = f"{BASE_URL}/serviceDAp/api/c360/init?logHash={log_hash}&channel=PORTAL"
-        headers = {**self._headers(), "referer": f"{BASE_URL}/my-eni/home"}
-        try:
-            async with self._session.get(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                body = await response.text()
-                updates, parse_failures = self._set_cookie_updates(response)
-                self._log_cookie_response("c360/init", response, updates, parse_failures)
-                self._check_session_response("c360/init", response, body)
-                if response.status >= 400:
-                    _LOGGER.warning(
-                        "Plenitude c360/init failed: HTTP %s, content type: %s, "
-                        "Set-Cookie names: %s",
-                        response.status,
-                        response.content_type,
-                        self._set_cookie_names(response),
-                    )
-                    raise PlenitudeApiError(f"Session refresh returned HTTP {response.status}")
-        except aiohttp.ClientError as err:
-            raise PlenitudeApiError("Unable to refresh Plenitude session") from err
-        except TimeoutError as err:
-            raise PlenitudeApiError("Plenitude c360/init request timed out") from err
-
-        if not updates:
-            _LOGGER.debug("Plenitude c360/init completed without updating cookies")
-            return
-        self._apply_cookie_updates(updates)
+        url = f"{BASE_URL}/serviceDAp/api/c360/init?logHash={self._log_hash()}&channel=PORTAL"
+        await self._json_request(
+            "GET", url, "init", headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
+        )
 
     def _endpoint_url(self, endpoint: str) -> str:
         account_id = quote(self._account_id, safe="")
@@ -305,21 +281,17 @@ class PlenitudeApi:
         details = await self._json_request(
             "GET",
             self._endpoint_url("details"),
-            "panel details",
+            "details",
             headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
         )
-        if not isinstance(details, dict) or not isinstance(details.get("panels"), list):
-            raise PlenitudeApiError("Details response does not contain panels")
-
         requested_panels = [
             {key: panel.get(key) for key in ("identifier", "position", "power")}
-            for panel in details["panels"]
-            if panel.get("identifier")
+            for panel in details.values()
         ]
         production = await self._json_request(
             "POST",
             self._endpoint_url("instant-production"),
-            "instant production",
+            "production",
             headers={
                 **self._headers(),
                 "content-type": "application/json",
@@ -327,28 +299,28 @@ class PlenitudeApi:
             },
             json=requested_panels,
         )
-        production_panels = production.get("panels", []) if isinstance(production, dict) else production
-        if not isinstance(production_panels, list):
-            raise PlenitudeApiError("Production response does not contain a panel list")
-        production_by_identifier = {
-            panel.get("identifier"): panel
-            for panel in production_panels
-            if isinstance(panel, dict) and panel.get("identifier")
-        }
         return [
-            {**panel, **production_by_identifier.get(panel["identifier"], {})}
-            for panel in details["panels"]
-            if panel.get("identifier")
+            {**panel, **production.get(key, {}), "identifier": key}
+            for key, panel in details.items()
         ]
 
-    async def async_fetch_panels(self) -> list[dict[str, Any]]:
-        """Fetch panel metadata and production, retrying once after session renewal."""
+    async def _fetch_with_renewal(self, fetch):
+        """Renew once for confirmed expiry. A refusal alone never starts renewal."""
         try:
-            return await self._async_fetch_panels_once()
+            return await fetch()
+        except PlenitudeSessionRejectedError:
+            raise
         except PlenitudeAuthError:
-            _LOGGER.debug("Plenitude session rejected; initializing it")
+            _LOGGER.debug("Plenitude session expired; initializing it")
+        try:
             await self.async_initialize_session()
-            return await self._async_fetch_panels_once()
+            return await fetch()
+        except PlenitudeSessionRejectedError as err:
+            raise PlenitudeAuthError("Plenitude session renewal rejected") from err
+
+    async def async_fetch_panels(self) -> list[dict[str, Any]]:
+        """Fetch panel metadata and production."""
+        return await self._fetch_with_renewal(self._async_fetch_panels_once)
 
     async def async_fetch_daily_production(self, pod: str, day: date) -> dict[str, Any]:
         """Fetch the portal's aggregate quarter-hour energy for a completed day."""
@@ -364,17 +336,11 @@ class PlenitudeApi:
             "logHash": self._log_hash(),
             "channel": "PORTAL",
         }
-        for attempt in range(2):
-            try:
-                result = await self._json_request(
-                    "GET", url, "daily aggregate production", params=params,
-                    headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
-                )
-                if not isinstance(result, dict):
-                    raise PlenitudeApiError("Invalid aggregate production response")
-                return result
-            except PlenitudeAuthError:
-                if attempt:
-                    raise
-                await self.async_initialize_session()
-        raise PlenitudeApiError("Unable to fetch aggregate production")
+
+        async def fetch():
+            return await self._json_request(
+                "GET", url, "aggregate", day=day, params=params,
+                headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
+            )
+
+        return await self._fetch_with_renewal(fetch)

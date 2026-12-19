@@ -13,6 +13,12 @@ hourly-equivalent Wh value; the integration uses the unchanged value for
 the five-minute energy. It also provides a cumulative `Total Production` sensor
 (`Wh`) for the Energy Dashboard.
 
+Panel requests preserve the original identifier type. Readings and stored
+balances use text keys, keeping leading zeros significant. Ambiguous IDs
+reject the response. Legacy numeric pending entries retain their original
+representation. Duplicate keys block loading and inconsistent checkpoint
+copies block repair or undo before statistics are changed.
+
 ## Install
 
 Copy `custom_components/plenitude_panels` into the `custom_components` directory
@@ -36,8 +42,8 @@ The integration needs browser-session values entered directly in its UI:
 
 Plenitude login includes CAPTCHA and may require OTP, so Home Assistant cannot
 perform the initial browser login. At startup and then every five minutes, the
-integration calls `c360/init` with the saved browser session and persists all
-returned cookie updates, including `GAESA` and `GYSESSION`. This session
+integration calls `c360/init` with the saved browser session and persists
+validated cookie updates, including `GAESA` and `GYSESSION`. This session
 maintenance continues even when panel data is configured to refresh less often.
 
 Setup and configuration validation use dedicated HTTP sessions with automatic
@@ -46,16 +52,26 @@ the explicit Cookie header. Only the integration applies successful response
 cookie updates; rejected response cookies are not automatically reused.
 Temporary validation sessions are detached without closing HA's shared connector.
 
-When Plenitude rejects the saved browser session, Home Assistant starts a
-reauthentication flow. Capture Cookie and User-Agent from the same successful
+After the first successful panel update, the coordinator tolerates two HTTP 406
+responses and retries only at the normal five-minute intervals.
+A history-only refusal stops further history until the hourly check but keeps
+confirmed live readings. A clean cycle resets the count. Failed requests and
+storage errors leave it unchanged. Manual previews do not count.
+Only a transport timeout during scheduled initialization of an established entry
+gets one immediate retry. A fetch can renew once on explicit expiry.
+
+A third unresolved refusal, a setup refusal or a refusal during renewal
+requires reauthentication. Capture Cookie and User-Agent from the same successful
 API request after a fresh browser login. Both fields are available in that flow.
 
 HTTP 406 means the server rejected the request; it does not prove the cookie
 expired. First check that Cookie and User-Agent match the working browser session.
 If rejection persists, site protection may also check other client characteristics
 or the network address. A matching User-Agent alone cannot guarantee acceptance.
-Diagnostic logs identify the endpoint, HTTP status, response content type and
-returned cookie names without recording cookie values or response bodies.
+The 406 warning identifies the endpoint and status. Cookie names, values and
+response bodies stay out of diagnostics. Redirects are rejected. Only successful
+responses with a valid endpoint structure can update the session. A later error
+does not discard an earlier valid update or overwrite newer configuration.
 
 To replace credentials before they expire, or to change the account ID,
 supply ID, User-Agent, POD, recovery switch, or polling interval, open the integration and
@@ -86,6 +102,17 @@ the integration polling interval above five minutes if the cumulative total is
 used for energy reporting.
 
 ## Missing-production recovery
+
+Automatic sampling stages the changed window and checks the stored day before
+publishing it. A failed write leaves earlier confirmed days intact. At local
+midnight the last window and its allocation share one write. Repeated samples
+can fill missing readings but never replace the first valid value.
+
+The client validates units, finite readings and unique local quarter-hour
+boundaries before accepting session changes. A well-formed partial or empty
+series may refresh the session. Allocation still requires a complete day
+(92, 96 or 100 quarters in Europe/Rome). Raw rows remain available to count
+negative samples in manual previews.
 
 With a POD configured and recovery enabled, the integration checks completed
 days once per hour, retaining the last seven days of live five-minute samples
