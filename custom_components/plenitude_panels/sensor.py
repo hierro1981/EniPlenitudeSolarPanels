@@ -239,7 +239,7 @@ class PlenitudeTotalProductionSensor(PlenitudePanelSensor, RestoreSensor):
             "last_recovered_day": recovery.state["last_days"].get(self._panel_id),
             "recovery_status": recovery.status,
             "recovery_pending_statistics": sum(
-                record["panel"] == self._panel_id for record in recovery.state["pending"]
+                str(record["panel"]) == self._panel_id for record in recovery.state["pending"]
             ),
         }
 

@@ -53,7 +53,7 @@ def snapshot(instance, entry_id, entities, bounds, pending):
                 "hour": _series(read_series(instance, entity, 0), start, end),
                 "short": _series(read_series(instance, entity, end, period="5minute"), end, end)}
         for record in pending:
-            if record["panel"] != panel:
+            if str(record["panel"]) != panel:
                 continue
             stamp = datetime.fromisoformat(record["day"]).replace(tzinfo=UTC).timestamp()
             applied = any(t == stamp and target >= record["target"] - 1e-6 for t, target in audits.get(panel, []))

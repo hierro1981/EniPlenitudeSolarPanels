@@ -11,7 +11,7 @@ from homeassistant.util import dt as dt_util
 from .const import CONF_ACCOUNT_ID, CONF_POD, CONF_SUPPLY_ID, DOMAIN
 from .manual_recovery import RecoveryError
 from .manual_recovery import async_analyze as analyze_recovery
-from .recovery import day_bounds
+from .recovery import day_bounds, pending_index
 from .recovery_statistics import (
     async_barrier, async_execute_journal, async_recorder_job, statistics_lock,
 )
@@ -52,16 +52,26 @@ async def async_analyze(hass, recovery, panels, day):
     return analysis
 
 
+def _checked_pending(recovery, records):
+    """Only the panel ID type may differ between pending and checkpoint copies."""
+    pending = pending_index(recovery.state["pending"])
+    acknowledgements = pending_index(records)
+    for key, record in acknowledgements.items():
+        current = pending.get(key)
+        if current is not None and current != {**record, "panel": current["panel"]}:
+            raise RecoveryError("repair_undo_conflict")
+    return pending, acknowledgements
+
+
 def _acknowledge(recovery, records):
-    keys = {(record["panel"], record["day"], record["target"]) for record in records}
-    recovery.state["pending"] = [record for record in recovery.state["pending"]
-                                  if (record["panel"], record["day"], record["target"]) not in keys]
+    pending, acknowledgements = _checked_pending(recovery, records)
+    recovery.state["pending"] = [record for key, record in pending.items() if key not in acknowledgements]
 
 
 def _restore_pending(recovery, records):
-    keys = {(record["panel"], record["day"], record["target"]) for record in recovery.state["pending"]}
-    recovery.state["pending"].extend(deepcopy(record) for record in records
-                                      if (record["panel"], record["day"], record["target"]) not in keys)
+    pending, acknowledgements = _checked_pending(recovery, records)
+    recovery.state["pending"].extend(deepcopy(record) for key, record in acknowledgements.items()
+                                      if key not in pending)
     recovery.state["pending"].sort(key=lambda record: (record["created"], record["target"]))
 
 
@@ -81,6 +91,8 @@ async def _async_reconcile_journal(hass, recovery):
         if backup["phase"] == "applied":
             return
         raise RecoveryError("repair_undo_conflict")
+    if backup["phase"] in ("prepared", "undo_prepared"):
+        _checked_pending(recovery, backup["plan"]["acknowledgements"])
     before = deepcopy(recovery.state)
     if backup["phase"] == "undo_prepared":
         await async_execute_journal(hass, recovery, backup["undo_journal"])
@@ -113,6 +125,7 @@ async def _async_apply(hass, recovery, plan):
         raise RecoveryError("preview_stale")
     if not plan["journal"]["steps"] and not plan["acknowledgements"]:
         return False
+    _checked_pending(recovery, plan["acknowledgements"])
     await async_barrier(hass)
     entities = {p: d["entity"] for p, d in plan["snapshot"]["panels"].items()}
     fresh = await async_recorder_job(
@@ -163,6 +176,7 @@ async def _async_undo(hass, recovery):
         raise RecoveryError("repair_no_backup")
     if "journal" not in backup["plan"]:
         raise RecoveryError("repair_undo_conflict")
+    _checked_pending(recovery, backup["plan"]["acknowledgements"])
     backup["undo_journal"] = undo_journal(backup["plan"])
     backup["phase"] = "undo_prepared"
     try:
