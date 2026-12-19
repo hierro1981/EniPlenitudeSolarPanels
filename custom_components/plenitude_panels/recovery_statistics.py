@@ -13,10 +13,15 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 
+from .manual_recovery import RecoveryError
 from .recovery import day_bounds, number
 
 _RECORDER_TIMEOUT = 30
 _READ_JOBS = "plenitude_panels_recorder_read_jobs"
+
+
+class JournalConflict(RecoveryError):
+    """Stale preflight or unconfirmed import, preserving the manual error key."""
 
 
 class RecorderTimeoutError(TimeoutError):
@@ -100,8 +105,6 @@ async def async_execute_journal(hass, recovery, journal):
     a restart uncommitted queue tasks no longer exist. Missing/changed witnesses
     are a conflict, not permission to guess. Each public call is a separate commit.
     """
-    from .manual_recovery import RecoveryError
-
     await async_barrier(hass)
     for step in journal["steps"]:
         if step["phase"] == "done":
@@ -111,7 +114,7 @@ async def async_execute_journal(hass, recovery, journal):
         if current_metadata is None or current_metadata.get("unit_of_measurement") != step.get(
             "unit", step.get("metadata", {}).get("unit_of_measurement"),
         ) or current_metadata.get("source") != "recorder":
-            raise RecoveryError("preview_stale")
+            raise JournalConflict("preview_stale")
         tolerance = {"Wh": 1e-6, "kWh": 1e-9, "MWh": 1e-12}[current_metadata["unit_of_measurement"]]
 
         def matches(left, right):
@@ -170,7 +173,7 @@ async def async_execute_journal(hass, recovery, journal):
                     continue
                 if ((row is not None) != point["existed"] or not matches(value, point["before"])
                     or row is not None and not matches(row.get("state"), point["state"])):
-                    raise RecoveryError("preview_stale")
+                    raise JournalConflict("preview_stale")
                 todo.append({"start": utc(point["start"]), "sum": point["after"], "state": point["state"]})
             if todo:
                 await recovery.store.async_save(recovery.state)
@@ -183,7 +186,7 @@ async def async_execute_journal(hass, recovery, journal):
             actual = {row["start"]: row for row in rows}
             if any(p["start"] not in actual or not matches(actual[p["start"]].get("sum"), p["after"])
                    or not matches(actual[p["start"]].get("state"), p["state"]) for p in points):
-                raise RecoveryError("repair_undo_conflict")
+                raise JournalConflict("repair_undo_conflict")
         step["phase"] = "done"
         await recovery.store.async_save(recovery.state)
 

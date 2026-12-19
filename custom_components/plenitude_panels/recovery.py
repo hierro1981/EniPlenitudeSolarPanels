@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from math import isfinite
@@ -26,6 +27,7 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 _STATISTICS_BUDGET = 5.0
+_STATISTICS_CONFLICT_DELAY = 3600.0
 
 
 def number(value: Any) -> float | None:
@@ -132,6 +134,14 @@ def reconstruct(
     return {panel: intervals for panel, intervals in recovered.items() if intervals}
 
 
+@dataclass
+class _StatisticsConflict:
+    record: dict
+    journal: dict
+    entity_id: str
+    retry_at: float | None = None
+
+
 class ProductionRecovery:
     """Keep a bounded live history and a durable, idempotent recovery ledger."""
 
@@ -149,8 +159,10 @@ class ProductionRecovery:
         self._last_attempt: datetime | None = None
         self.status = "starting"
         self._statistics_cursor: tuple[tuple, int] | None = None
+        self._statistics_conflicts: dict[int, _StatisticsConflict] = {}
 
     async def async_load(self) -> None:
+        self._statistics_conflicts.clear()
         if stored := await self.store.async_load():
             self.state = stored
         if "allocations" not in self.state:
@@ -280,8 +292,9 @@ class ProductionRecovery:
             backup = None
         if not self.state["pending"] and not backup:
             self._statistics_cursor = None
+            self._statistics_conflicts.clear()
             return
-        from .recovery_statistics import RecorderTimeoutError, async_move_recovery
+        from .recovery_statistics import JournalConflict, RecorderTimeoutError, async_move_recovery
 
         deadline = monotonic() + _STATISTICS_BUDGET
         if backup:
@@ -310,6 +323,7 @@ class ProductionRecovery:
         cursor, remaining = self._statistics_cursor or (None, 0)
         matches = []
         owners = {}
+        conflicts = {}
         work = []
         for record in pending:
             key = record["panel"], record["day"], record["target"]
@@ -329,7 +343,13 @@ class ProductionRecovery:
                     targets.add(target)
                 for target in targets:
                     owners.setdefault(target, record)
+                # A missing sensor retains the delay. A replacement starts afresh.
+                conflict = self._statistics_conflicts.get(id(record))
+                if (conflict and conflict.record is record and conflict.journal is journal
+                        and (not entity_id or conflict.entity_id == entity_id)):
+                    conflicts[id(record)] = conflict
             work.append((key, record, entity_id, targets))
+        self._statistics_conflicts = conflicts
 
         if len(matches) == 1:
             start = matches[0]
@@ -340,21 +360,39 @@ class ProductionRecovery:
         for offset, (key, record, entity_id, targets) in enumerate(work[start:]):
             if not entity_id or any(owners.get(target, record) is not record for target in targets):
                 continue
+            conflict = conflicts.get(id(record))
+            if conflict and conflict.retry_at is not None and monotonic() < conflict.retry_at:
+                continue
             if timed_out or monotonic() >= deadline or self._backup_in_progress():
                 # Allow appends to use spare time without starving the head.
                 if offset < remaining:
                     self._statistics_cursor = (key, remaining - offset)
                 return
+            repeated = conflict is not None and conflict.retry_at is not None
+            if conflict:
+                # A timeout or another error breaks the streak, not the warning episode.
+                conflict.retry_at = None
             try:
                 done = await async_move_recovery(self.hass, self.entry.entry_id, entity_id, record, self)
             except RecorderTimeoutError:
                 _LOGGER.debug("Recorder timeout, deferring remaining statistics corrections")
                 timed_out = True
+            except JournalConflict as err:
+                if conflict is None:
+                    _LOGGER.warning(
+                        "Automatic production recovery retained a correction: %s. "
+                        "Review the affected statistics before making manual changes.",
+                        "statistics changed" if err.args == ("preview_stale",) else "import not confirmed",
+                    )
+                    conflict = _StatisticsConflict(record, record["statistics_journal"], entity_id)
+                    conflicts[id(record)] = conflict
+                conflict.retry_at = monotonic() + (_STATISTICS_CONFLICT_DELAY if repeated else 0)
             except Exception:  # Recorder failures must not interrupt live production.
                 _LOGGER.exception("Unable to correct recovered production statistics")
             else:
                 if done:
                     pending.remove(record)
+                    conflicts.pop(id(record), None)
                     await self.store.async_save(self.state)
                     continue
             # A failed attempt can leave a newly prepared import for this entity.

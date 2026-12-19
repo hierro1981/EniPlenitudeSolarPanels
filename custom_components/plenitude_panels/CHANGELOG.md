@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.2
+
+### Fixed
+
+- Warn once when automatic statistics checks find changed data or cannot confirm an hourly import. Retry on the next eligible pass, then wait an hour after each repeated conflict while independent corrections continue.
+- Verify pending imports before submitting missing changes. Keep ambiguous adjustments pending and preserve the error messages for manual repairs.
+
 ## 0.12.1
 
 ### Fixed
