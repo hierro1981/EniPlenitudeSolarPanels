@@ -29,6 +29,7 @@ from custom_components.plenitude_panels.recovery import (
 from custom_components.plenitude_panels.recovery_statistics import (
     async_move_recovery, recovery_plan,
 )
+from custom_components.plenitude_panels.sensor import PlenitudeTotalProductionSensor
 
 ROME = ZoneInfo("Europe/Rome")
 DAY = date(2026, 10, 31)
@@ -361,4 +362,212 @@ def test_live_five_minute_sampling_midnight_and_durable_recovery_replay():
             api.async_fetch_daily_production.assert_not_awaited()
             assert restored.status == "disabled"
             assert restored.total("b") == 60
+    asyncio.run(run())
+
+
+@pytest.fixture
+def automatic(recorder):
+    pending = record()
+    entry = owner(recorder).entry
+    entry.unique_id = "account_supply"
+    with patch("custom_components.plenitude_panels.recovery.Store"):
+        recovery = ProductionRecovery(recorder.hass, entry, None)
+    recovery.store = SimpleNamespace(async_save=AsyncMock())
+    recovery.state.update(pending=[pending], totals={"a": 90})
+    recovery.entities["a"] = "sensor.panel_total"
+    return recovery, pending
+
+
+def test_automatic_checkpoint_reconciliation_and_undo(recorder, automatic):
+    from custom_components.plenitude_panels import manual_repair
+    from custom_components.plenitude_panels.statistics_repair import undo_journal
+
+    async def run():
+        recovery, pending = automatic
+        before = values(recorder)
+        plan = {"journal": recovery_plan(recorder, "sensor.panel_total", pending), "acknowledgements": [pending]}
+        backup = recovery.state["repair_backup"] = {"phase": "prepared", "plan": plan}
+        await recovery.async_correct_statistics()
+        assert backup["phase"] == "applied" and not recovery.state["pending"]
+        assert values(recorder)[QUARTER] == 100
+        await recovery.async_correct_statistics()
+        await manual_repair.async_undo(recorder.hass, recovery)
+        assert values(recorder) == before and recovery.state["pending"] == [pending]
+
+        # A restart during undo must restore the acknowledgement even without a loaded sensor.
+        recovery.entities.clear()
+        backup["phase"] = "undo_prepared"
+        backup["undo_journal"] = undo_journal(plan)
+        recovery.state["pending"].clear()
+        await recovery.async_correct_statistics()
+        assert backup["phase"] == "undone" and recovery.state["pending"] == [pending]
+        assert values(recorder) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["verified", "stale", "unconfirmed"])
+def test_automatic_journal_verification(recorder, automatic, caplog, outcome):
+    def short_series():
+        with recorder.get_session() as session:
+            rows = session.query(StatisticsShortTerm).filter_by(metadata_id=1)
+            return {row.start_ts: (row.sum, row.state) for row in rows}
+
+    async def run():
+        recovery, pending = automatic
+        coordinator = SimpleNamespace(recovery=recovery, data={"a": {"instantProductionWh": 120}}, sample_id=1)
+        sensor = PlenitudeTotalProductionSensor(coordinator, recovery.entry, "a")
+        sensor._add_current_sample()
+        before = values(recorder)
+        short = short_series()
+        assert sensor.native_value == 100
+        if outcome == "stale":
+            plan = recovery_plan(recorder, "sensor.panel_total", pending)
+            next(point for point in plan["steps"][0]["points"] if point["start"] == QUARTER)["before"] = 9
+            pending["statistics_journal"] = plan
+
+        submit = recorder.async_import_statistics
+        with patch.object(recorder, "async_import_statistics", wraps=submit if outcome == "verified" else None) as send, \
+             patch("custom_components.plenitude_panels.recovery.monotonic") as clock:
+            async def attempt(second):
+                clock.return_value = second
+                recorder.async_add_executor_job.reset_mock()
+                recorder.async_block_till_done.reset_mock()
+                await recovery.async_correct_statistics()
+                assert sensor.extra_state_attributes["recovery_pending_statistics"] == len(recovery.state["pending"])
+                return recorder.async_add_executor_job.await_count, recorder.async_block_till_done.await_count
+
+            if outcome == "verified":
+                await attempt(0)
+                send.assert_called_once()
+                assert not caplog.records
+            else:
+                tries = [await attempt(second) for second in (0, 300, 600)]
+                assert send.call_count == (2 if outcome == "unconfirmed" else 0)
+                assert all(tries[0]) and all(tries[1]) and tries[2] == (0, 0)
+                assert await attempt(3899) == (0, 0)
+                assert all(await attempt(3900))
+                assert await attempt(7499) == (0, 0)
+                assert recovery.state["pending"] == [pending]
+                assert values(recorder) == before
+                assert len(caplog.records) == 1 and caplog.records[0].levelname == "WARNING"
+                assert not caplog.records[0].exc_info
+                cause = "statistics changed" if outcome == "stale" else "import not confirmed"
+                assert cause in caplog.records[0].getMessage()
+                if outcome == "stale":
+                    send.assert_not_called()
+                    return
+                assert send.call_count == 3
+                # A queued import finally arrived. The next verification must not resubmit it.
+                submit(*send.call_args.args)
+                await attempt(7500)
+                assert send.call_count == 3
+        assert not recovery.state["pending"]
+        assert values(recorder)[QUARTER] == before[QUARTER] + 90
+        assert values(recorder)[END + 3600] == before[END + 3600]
+        assert short_series() == short
+        assert sensor.native_value == 100 and sensor.extra_state_attributes["live_energy_wh"] == 10
+        assert not recorder.adjustments
+
+        if outcome == "unconfirmed":
+            # A verified correction must not suppress a new conflict on manual restore.
+            step = pending["statistics_journal"]["steps"][0]
+            step["phase"] = "prepared"
+            step["metadata"]["unit_of_measurement"] = "kWh"
+            recovery.state["pending"].append(pending)
+            await recovery.async_correct_statistics()
+            assert len(caplog.records) == 2 and caplog.records[-1].levelname == "WARNING"
+    asyncio.run(run())
+
+
+def test_automatic_conflict_does_not_hide_ambiguous_delta(recorder, automatic, caplog):
+    async def run():
+        recovery, pending = automatic
+        pending["statistics_journal"] = {"steps": [{
+            "kind": "delta", "phase": "submitted", "entity": "sensor.panel_total", "unit": "Wh",
+            "start": QUARTER, "delta": 90,
+            "witnesses": [{"start": QUARTER, "period": "hour", "before": 10, "after": 100}],
+        }]}
+        await recovery.async_correct_statistics()
+        assert recovery.state["pending"] == [pending] and not recorder.adjustments
+        assert caplog.records[-1].exc_info[1].args == ("repair_undo_conflict",)
+        assert caplog.records[-1].levelname == "ERROR"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "reload", "retarget"])
+def test_automatic_conflict_episode(recorder, automatic, caplog, change):
+    async def run():
+        recovery, pending = automatic
+        journal = recovery_plan(recorder, "sensor.panel_total", pending)
+        journal["steps"][0]["metadata"]["unit_of_measurement"] = "kWh"
+        pending["statistics_journal"] = journal
+        with patch("custom_components.plenitude_panels.recovery.monotonic", return_value=0):
+            await recovery.async_correct_statistics()
+            await recovery.async_correct_statistics()
+            # A missing sensor still reserves the journal's target, while an independent one advances.
+            del recovery.entities["a"]
+            recovery.entities.update(b="sensor.panel_total", c="sensor.independent")
+            recovery.state["pending"].extend([{**record(), "panel": panel} for panel in "bc"])
+            with patch("custom_components.plenitude_panels.recovery_statistics.async_move_recovery",
+                       return_value=True) as move:
+                await recovery.async_correct_statistics()
+                assert [call.args[2] for call in move.await_args_list] == ["sensor.independent"]
+            assert [r["panel"] for r in recovery.state["pending"]] == ["a", "b"]
+            recovery.entities["a"] = "sensor.panel_total"
+            recorder.async_block_till_done.reset_mock()
+            await recovery.async_correct_statistics()
+            recorder.async_block_till_done.assert_not_awaited()
+            recovery.state["pending"].pop()
+            if change == "retarget":
+                recovery.entities["a"] = "sensor.replacement"
+            elif change == "replace":
+                pending["statistics_journal"] = json.loads(json.dumps(journal))
+            elif change == "remove":
+                recovery.state["pending"].clear()
+                await recovery.async_correct_statistics()
+                recovery.state["pending"].append(pending)
+            else:
+                recovery.store.async_load = AsyncMock(return_value=json.loads(json.dumps(recovery.state)))
+                await recovery.async_load()
+            await recovery.async_correct_statistics()
+            recorder.async_block_till_done.assert_awaited_once()
+            assert len(caplog.records) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_manual_import_retains_error_keys(recorder, automatic, stale):
+    from custom_components.plenitude_panels.manual_recovery import RecoveryError
+    from custom_components.plenitude_panels.recovery_statistics import async_execute_journal
+
+    async def run():
+        recovery, pending = automatic
+        journal = recovery_plan(recorder, "sensor.panel_total", pending)
+        if stale:
+            journal["steps"][0]["metadata"]["unit_of_measurement"] = "kWh"
+        key = "preview_stale" if stale else "repair_undo_conflict"
+        with patch.object(recorder, "async_import_statistics") as send, pytest.raises(RecoveryError, match=key):
+            await async_execute_journal(recorder.hass, recovery, journal)
+        assert send.call_count == (0 if stale else 1)
+    asyncio.run(run())
+
+
+def test_timeout_breaks_consecutive_conflicts_without_repeating_warning(automatic, caplog):
+    from custom_components.plenitude_panels import recovery_statistics as statistics
+
+    async def run():
+        recovery, pending = automatic
+        pending["statistics_journal"] = {"steps": [{"entity": "sensor.panel_total"}]}
+        stale = statistics.JournalConflict("preview_stale")
+        with (
+            patch.object(statistics, "async_move_recovery",
+                         side_effect=[stale, statistics.RecorderTimeoutError, stale, True]) as move,
+            patch("custom_components.plenitude_panels.recovery.monotonic") as clock,
+        ):
+            for second in (0, 300, 600, 900):
+                clock.return_value = second
+                await recovery.async_correct_statistics()
+            assert move.await_count == 4
+            assert not recovery.state["pending"]
+            assert len(caplog.records) == 1
     asyncio.run(run())

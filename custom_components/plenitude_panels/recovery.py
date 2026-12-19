@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from math import isfinite
+from time import monotonic
 from typing import Any
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -23,6 +26,8 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_STATISTICS_BUDGET = 5.0
+_STATISTICS_CONFLICT_DELAY = 3600.0
 
 
 def number(value: Any) -> float | None:
@@ -129,6 +134,14 @@ def reconstruct(
     return {panel: intervals for panel, intervals in recovered.items() if intervals}
 
 
+@dataclass
+class _StatisticsConflict:
+    record: dict
+    journal: dict
+    entity_id: str
+    retry_at: float | None = None
+
+
 class ProductionRecovery:
     """Keep a bounded live history and a durable, idempotent recovery ledger."""
 
@@ -145,8 +158,11 @@ class ProductionRecovery:
         self.entities: dict[str, str] = {}
         self._last_attempt: datetime | None = None
         self.status = "starting"
+        self._statistics_cursor: tuple[tuple, int] | None = None
+        self._statistics_conflicts: dict[int, _StatisticsConflict] = {}
 
     async def async_load(self) -> None:
+        self._statistics_conflicts.clear()
         if stored := await self.store.async_load():
             self.state = stored
         if "allocations" not in self.state:
@@ -256,13 +272,35 @@ class ProductionRecovery:
                 self.status = "reconciled"
         await self.store.async_save(self.state)
 
+    def _backup_in_progress(self) -> bool:
+        if "backup" not in self.hass.config.components:
+            return False
+        from homeassistant.components import backup
+        from homeassistant.components.backup.manager import BackupManagerState
+
+        try:
+            return backup.async_get_manager(self.hass).state is BackupManagerState.CREATE_BACKUP
+        except HomeAssistantError:
+            return False
+
     async def async_correct_statistics(self) -> None:
         """Finish durable pending corrections, even if new recovery is disabled."""
         if "recorder" not in self.hass.config.components:
             return
-        if self.state.get("repair_backup"):
+        backup = self.state.get("repair_backup")
+        if backup and backup.get("phase") in ("applied", "undone", "failed"):
+            backup = None
+        if not self.state["pending"] and not backup:
+            self._statistics_cursor = None
+            self._statistics_conflicts.clear()
+            return
+        from .recovery_statistics import JournalConflict, RecorderTimeoutError, async_move_recovery
+
+        deadline = monotonic() + _STATISTICS_BUDGET
+        if backup:
+            if backup.get("phase") not in ("prepared", "undo_prepared") or self._backup_in_progress():
+                return
             from .manual_repair import async_reconcile_journal
-            from .recovery_statistics import RecorderTimeoutError
 
             try:
                 await async_reconcile_journal(self.hass, self)
@@ -278,17 +316,85 @@ class ProductionRecovery:
                 _LOGGER.exception("Unable to reconcile statistics repair; retaining pending corrections")
                 return
             self._repair_timeout_logged = False
-        for record in list(self.state["pending"]):
-            entity_id = self.entities.get(record["panel"])
-            if entity_id is None:
-                continue
-            try:
-                from .recovery_statistics import async_move_recovery
 
+        # Reconciliation can restore records. Reserve all journal targets before
+        # resuming, including records before the cursor or without a loaded sensor.
+        pending = self.state["pending"]
+        cursor, remaining = self._statistics_cursor or (None, 0)
+        matches = []
+        owners = {}
+        conflicts = {}
+        work = []
+        for record in pending:
+            key = record["panel"], record["day"], record["target"]
+            if key == cursor:
+                matches.append(len(work))
+            entity_id = self.entities.get(key[0])
+            targets = {entity_id} if entity_id else set()
+            if "statistics_journal" in record:
+                journal = record["statistics_journal"]
+                steps = journal.get("steps") if isinstance(journal, dict) else None
+                if not isinstance(steps, list) or not steps:
+                    return
+                for step in steps:
+                    target = step.get("entity") if isinstance(step, dict) else None
+                    if not isinstance(target, str) or not target.strip():
+                        return  # Cannot prove which records are independent.
+                    targets.add(target)
+                for target in targets:
+                    owners.setdefault(target, record)
+                # A missing sensor retains the delay. A replacement starts afresh.
+                conflict = self._statistics_conflicts.get(id(record))
+                if (conflict and conflict.record is record and conflict.journal is journal
+                        and (not entity_id or conflict.entity_id == entity_id)):
+                    conflicts[id(record)] = conflict
+            work.append((key, record, entity_id, targets))
+        self._statistics_conflicts = conflicts
+
+        if len(matches) == 1:
+            start = matches[0]
+        else:
+            start, remaining = 0, len(work)
+        self._statistics_cursor = None
+        timed_out = False
+        for offset, (key, record, entity_id, targets) in enumerate(work[start:]):
+            if not entity_id or any(owners.get(target, record) is not record for target in targets):
+                continue
+            conflict = conflicts.get(id(record))
+            if conflict and conflict.retry_at is not None and monotonic() < conflict.retry_at:
+                continue
+            if timed_out or monotonic() >= deadline or self._backup_in_progress():
+                # Allow appends to use spare time without starving the head.
+                if offset < remaining:
+                    self._statistics_cursor = (key, remaining - offset)
+                return
+            repeated = conflict is not None and conflict.retry_at is not None
+            if conflict:
+                # A timeout or another error breaks the streak, not the warning episode.
+                conflict.retry_at = None
+            try:
                 done = await async_move_recovery(self.hass, self.entry.entry_id, entity_id, record, self)
+            except RecorderTimeoutError:
+                _LOGGER.debug("Recorder timeout, deferring remaining statistics corrections")
+                timed_out = True
+            except JournalConflict as err:
+                if conflict is None:
+                    _LOGGER.warning(
+                        "Automatic production recovery retained a correction: %s. "
+                        "Review the affected statistics before making manual changes.",
+                        "statistics changed" if err.args == ("preview_stale",) else "import not confirmed",
+                    )
+                    conflict = _StatisticsConflict(record, record["statistics_journal"], entity_id)
+                    conflicts[id(record)] = conflict
+                conflict.retry_at = monotonic() + (_STATISTICS_CONFLICT_DELAY if repeated else 0)
             except Exception:  # Recorder failures must not interrupt live production.
                 _LOGGER.exception("Unable to correct recovered production statistics")
-                continue
-            if done:
-                self.state["pending"].remove(record)
-                await self.store.async_save(self.state)
+            else:
+                if done:
+                    pending.remove(record)
+                    conflicts.pop(id(record), None)
+                    await self.store.async_save(self.state)
+                    continue
+            # A failed attempt can leave a newly prepared import for this entity.
+            if "statistics_journal" in record:
+                owners[entity_id] = record

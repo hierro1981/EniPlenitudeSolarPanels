@@ -123,6 +123,22 @@ guessing. Recorder must include these sensors. Pending corrections retry on the
 five-minute session heartbeat, including with longer panel polling intervals.
 Raw state history still shows when the total changed.
 
+Automatic corrections check a five-second budget between records. An operation
+already in progress can take longer. A Recorder timeout or Home Assistant backup
+creation also defers remaining work. Later passes resume independent records
+without allowing new arrivals to postpone older work indefinitely. Unresolved
+journals reserve their targets even when a sensor is unavailable. An unknown
+target or repair phase suspends the pass. Prepared repairs and undo operations
+resume first, leaving completed checkpoints available for manual use.
+
+When a preflight finds changed statistics or an import cannot be confirmed,
+automatic recovery logs one warning for that pending journal. It verifies
+again on the next eligible pass and waits one hour after each repeated
+conflict. A delayed import that matches the saved result needs no further
+write. Independent work continues. Verification, removal, replacement of
+the journal or sensor mapping, and reload clear the in-memory retry state.
+Ambiguous submitted adjustments remain pending without another submission.
+
 New journals are saved in the integration's existing Store, not Recorder markers.
 Legacy non-energy `plenitude_panels:recovery_audit_*` statistics remain read-only
 and are read through the public statistics API alongside the integration's energy
