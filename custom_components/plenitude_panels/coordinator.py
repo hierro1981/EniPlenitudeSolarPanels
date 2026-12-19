@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -65,7 +65,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await async_analyze(self.hass, self.recovery, self.data or {}, day)
             finally:
-                await self._async_persist_session()
+                self.async_persist_session()
 
     async def async_apply_recovery(self, plan):
         """Apply the preview once and publish totals without adding a live sample."""
@@ -78,20 +78,16 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.async_set_updated_data(dict(self.data or {}))
             await self.recovery.async_correct_statistics()
 
-    async def _async_persist_session(self) -> None:
-        """Persist only newly refreshed session values, without reloading the entry."""
+    @callback
+    def async_persist_session(self) -> None:
+        """Persist a rotation only if the entry still has its original cookie."""
         if not self.api.session_changed:
             return
-        if self.entry.data.get(CONF_COOKIE) != self.api.session_source_cookie:
-            _LOGGER.debug("Discarding cookie update from a stale Plenitude session")
-            self.api.mark_session_persisted()
-            return
-        session_data = self.api.session_data
-        updated_data = {
-            **self.entry.data,
-            CONF_COOKIE: session_data[CONF_COOKIE],
-        }
-        self.hass.config_entries.async_update_entry(self.entry, data=updated_data)
+        current = self.entry.data.get(CONF_COOKIE)
+        if current == self.api.session_source_cookie and current != self.api.session_data[CONF_COOKIE]:
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, **self.api.session_data}
+            )
         self.api.mark_session_persisted()
 
     async def async_analyze_statistics(self, day):
@@ -102,7 +98,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await async_analyze(self.hass, self.recovery, self.data or {}, day)
             finally:
-                await self._async_persist_session()
+                self.async_persist_session()
 
     async def async_repair_statistics(self, plan):
         from .manual_recovery import RecoveryError
@@ -157,7 +153,6 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._session_initialized = False
             else:
                 await self.api.async_initialize_session()
-                await self._async_persist_session()
 
             if not panel_refresh_due and self.data is not None:
                 await self.recovery.async_correct_statistics()
@@ -189,4 +184,4 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         finally:
             # Keep a successful init or details rotation across a later request
             # failure, rather than waiting for the whole panel sequence to pass.
-            await self._async_persist_session()
+            self.async_persist_session()

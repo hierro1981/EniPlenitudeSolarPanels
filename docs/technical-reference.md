@@ -13,6 +13,12 @@ hourly-equivalent Wh value; the integration uses the unchanged value for
 the five-minute energy. It also provides a cumulative `Total Production` sensor
 (`Wh`) for the Energy Dashboard.
 
+Panel requests preserve the original identifier type. Readings and stored
+balances use text keys, keeping leading zeros significant. Ambiguous IDs
+reject the response. Legacy numeric pending entries retain their original
+representation. Duplicate keys block loading and inconsistent checkpoint
+copies block repair or undo before statistics are changed.
+
 ## Install
 
 Copy `custom_components/plenitude_panels` into the `custom_components` directory
@@ -36,8 +42,8 @@ The integration needs browser-session values entered directly in its UI:
 
 Plenitude login includes CAPTCHA and may require OTP, so Home Assistant cannot
 perform the initial browser login. At startup and then every five minutes, the
-integration calls `c360/init` with the saved browser session and persists all
-returned cookie updates, including `GAESA` and `GYSESSION`. This session
+integration calls `c360/init` with the saved browser session and persists
+validated cookie updates, including `GAESA` and `GYSESSION`. This session
 maintenance continues even when panel data is configured to refresh less often.
 
 Setup and configuration validation use dedicated HTTP sessions with automatic
@@ -54,8 +60,10 @@ HTTP 406 means the server rejected the request; it does not prove the cookie
 expired. First check that Cookie and User-Agent match the working browser session.
 If rejection persists, site protection may also check other client characteristics
 or the network address. A matching User-Agent alone cannot guarantee acceptance.
-Diagnostic logs identify the endpoint, HTTP status, response content type and
-returned cookie names without recording cookie values or response bodies.
+The 406 warning identifies the endpoint and status. Cookie names, values and
+response bodies stay out of diagnostics. Redirects are rejected. Only successful
+responses with a valid endpoint structure can update the session. A later error
+does not discard an earlier valid update or overwrite newer configuration.
 
 To replace credentials before they expire, or to change the account ID,
 supply ID, User-Agent, POD, recovery switch, or polling interval, open the integration and

@@ -25,6 +25,21 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def pending_key(record: dict) -> tuple[str, str, float]:
+    """Legacy records can retain a numeric panel even after JSON stringifies map keys."""
+    return str(record["panel"]), record["day"], record["target"]
+
+
+def pending_index(records, error="repair_undo_conflict"):
+    """Never collapse two independent rows onto one canonical ledger key."""
+    indexed = {pending_key(record): record for record in records}
+    if len(indexed) != len(records):
+        from .manual_recovery import RecoveryError
+
+        raise RecoveryError(error)
+    return indexed
+
+
 def number(value: Any) -> float | None:
     """Read finite, nonnegative API values, including Italian decimals."""
     try:
@@ -148,12 +163,13 @@ class ProductionRecovery:
 
     async def async_load(self) -> None:
         if stored := await self.store.async_load():
+            pending_index(stored["pending"], "legacy_recovery_unknown")
             self.state = stored
         if "allocations" not in self.state:
             self.state["allocations"] = {}
             # Unfinished 0.7 recoveries still contain their original intervals.
             for record in self.state["pending"]:
-                self._remember_allocation(record["day"], record["panel"], record["intervals"])
+                self._remember_allocation(record["day"], str(record["panel"]), record["intervals"])
         pod = self.entry.data.get(CONF_POD, "")
         if self.state.get("pod") and pod and self.state["pod"] != pod:
             self.state["days"] = {}
@@ -279,7 +295,7 @@ class ProductionRecovery:
                 return
             self._repair_timeout_logged = False
         for record in list(self.state["pending"]):
-            entity_id = self.entities.get(record["panel"])
+            entity_id = self.entities.get(str(record["panel"]))
             if entity_id is None:
                 continue
             try:
