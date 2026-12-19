@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.2
+
+### Fixed
+
+- Match numeric and textual panel IDs consistently across live readings, restored limits, recovery, repair and undo. Reject duplicate IDs and conflicting recovery evidence before applying changes.
+
 ## 0.12.1
 
 ### Fixed

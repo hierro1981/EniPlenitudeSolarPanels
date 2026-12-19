@@ -13,6 +13,12 @@ hourly-equivalent Wh value; the integration uses the unchanged value for
 the five-minute energy. It also provides a cumulative `Total Production` sensor
 (`Wh`) for the Energy Dashboard.
 
+Panel requests preserve the original identifier type. Readings and stored
+balances use text keys, keeping leading zeros significant. Ambiguous IDs
+reject the response. Legacy numeric pending entries retain their original
+representation. Duplicate keys block loading and inconsistent checkpoint
+copies block repair or undo before statistics are changed.
+
 ## Install
 
 Copy `custom_components/plenitude_panels` into the `custom_components` directory

@@ -206,9 +206,19 @@ class PlenitudeApi:
         panels = payload.get("panels") if isinstance(payload, dict) else payload
         if endpoint == "details" and not isinstance(payload, dict):
             raise PlenitudeApiError("Invalid panel details")
-        if not isinstance(panels, list) or not all(isinstance(panel, dict) for panel in panels):
-            raise PlenitudeApiError("Invalid panel list")
-        return panels
+        if not isinstance(panels, list):
+            raise PlenitudeApiError("Missing panel list")
+        # Keep the original value for the wire, index both lists by their Store key.
+        indexed = {}
+        for panel in panels:
+            identifier = panel.get("identifier") if isinstance(panel, dict) else None
+            if type(identifier) not in (str, int) or not identifier or not str(identifier).strip():
+                raise PlenitudeApiError("Invalid panel identifier")
+            key = str(identifier)
+            if key in indexed:
+                raise PlenitudeApiError("Duplicate panel identifier")
+            indexed[key] = panel
+        return indexed
 
     async def _json_request(
         self, method: str, url: str, endpoint: str, **kwargs: Any
@@ -266,8 +276,7 @@ class PlenitudeApi:
         )
         requested_panels = [
             {key: panel.get(key) for key in ("identifier", "position", "power")}
-            for panel in details
-            if panel.get("identifier")
+            for panel in details.values()
         ]
         production = await self._json_request(
             "POST",
@@ -280,15 +289,9 @@ class PlenitudeApi:
             },
             json=requested_panels,
         )
-        production_by_identifier = {
-            panel.get("identifier"): panel
-            for panel in production
-            if panel.get("identifier")
-        }
         return [
-            {**panel, **production_by_identifier.get(panel["identifier"], {})}
-            for panel in details
-            if panel.get("identifier")
+            {**panel, **production.get(key, {}), "identifier": key}
+            for key, panel in details.items()
         ]
 
     async def async_fetch_panels(self) -> list[dict[str, Any]]:

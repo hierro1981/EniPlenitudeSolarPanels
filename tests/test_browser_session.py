@@ -367,3 +367,32 @@ def test_cookie_deletion_only_after_success():
     api = PlenitudeApi(session, "GAESA=old; keep=yes", "account", "supply")
     asyncio.run(api.async_initialize_session())
     assert api.session_data["cookie"] == "keep=yes"
+
+
+@pytest.mark.parametrize("endpoint", ["details", "production"])
+@pytest.mark.parametrize("ids", [[None], [""], ["  "], [True], [False], [0], [1.0], [[]], [{}],
+                                 ["a", "a"], [1, "1"]])
+def test_bad_panel_list_cannot_rotate_session(endpoint, ids):
+    session = Mock()
+    panels = [{"identifier": key} for key in ids]
+    session.request.return_value = response({"panels": panels}, cookies=["GAESA=rejected"])
+    api = PlenitudeApi(session, DATA["cookie"], "account", "supply")
+    with pytest.raises(PlenitudeApiError):
+        asyncio.run(api._json_request("GET", "https://example.test", endpoint))
+    assert not api.session_changed
+    assert api.session_data["cookie"] == DATA["cookie"]
+
+
+@pytest.mark.parametrize("wire,reading", [(1, "1"), ("1", 1)])
+def test_panel_join_keeps_wire_types_and_missing_readings(wire, reading):
+    session = Mock()
+    session.request.side_effect = [
+        response({"panels": [{"identifier": key} for key in (wire, "01", "B")]}),
+        response([{"identifier": reading, "instantProductionWh": 120},
+                  {"identifier": "01", "instantProductionWh": 0}]),
+    ]
+    api = PlenitudeApi(session, DATA["cookie"], "account", "supply")
+    panels = asyncio.run(api.async_fetch_panels())
+    assert [p["identifier"] for p in session.request.call_args.kwargs["json"]] == [wire, "01", "B"]
+    assert panels == [{"identifier": "1", "instantProductionWh": 120},
+                      {"identifier": "01", "instantProductionWh": 0}, {"identifier": "B"}]
