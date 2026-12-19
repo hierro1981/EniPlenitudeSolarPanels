@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1
+
+### Fixed
+
+- Stop automatic statistics work after a Recorder timeout, during backup creation or once five seconds have elapsed between records. Finish in-flight operations and resume independent corrections fairly across refreshes.
+- Reserve journal targets even for unavailable sensors. Resume prepared repairs and undo operations while preserving completed checkpoints.
+
 ## 0.12.0
 
 ### Changed

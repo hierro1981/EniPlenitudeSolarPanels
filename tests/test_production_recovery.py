@@ -362,3 +362,43 @@ def test_live_five_minute_sampling_midnight_and_durable_recovery_replay():
             assert restored.status == "disabled"
             assert restored.total("b") == 60
     asyncio.run(run())
+
+
+@pytest.fixture
+def automatic(recorder):
+    pending = record()
+    entry = owner(recorder).entry
+    entry.unique_id = "account_supply"
+    with patch("custom_components.plenitude_panels.recovery.Store"):
+        recovery = ProductionRecovery(recorder.hass, entry, None)
+    recovery.store = SimpleNamespace(async_save=AsyncMock())
+    recovery.state.update(pending=[pending], totals={"a": 90})
+    recovery.entities["a"] = "sensor.panel_total"
+    return recovery, pending
+
+
+def test_automatic_checkpoint_reconciliation_and_undo(recorder, automatic):
+    from custom_components.plenitude_panels import manual_repair
+    from custom_components.plenitude_panels.statistics_repair import undo_journal
+
+    async def run():
+        recovery, pending = automatic
+        before = values(recorder)
+        plan = {"journal": recovery_plan(recorder, "sensor.panel_total", pending), "acknowledgements": [pending]}
+        backup = recovery.state["repair_backup"] = {"phase": "prepared", "plan": plan}
+        await recovery.async_correct_statistics()
+        assert backup["phase"] == "applied" and not recovery.state["pending"]
+        assert values(recorder)[QUARTER] == 100
+        await recovery.async_correct_statistics()
+        await manual_repair.async_undo(recorder.hass, recovery)
+        assert values(recorder) == before and recovery.state["pending"] == [pending]
+
+        # A restart during undo must restore the acknowledgement even without a loaded sensor.
+        recovery.entities.clear()
+        backup["phase"] = "undo_prepared"
+        backup["undo_journal"] = undo_journal(plan)
+        recovery.state["pending"].clear()
+        await recovery.async_correct_statistics()
+        assert backup["phase"] == "undone" and recovery.state["pending"] == [pending]
+        assert values(recorder) == before
+    asyncio.run(run())
