@@ -22,7 +22,8 @@ from homeassistant.components.recorder.statistics import import_statistics, adju
 from homeassistant.util import dt as dt_util
 
 from custom_components.plenitude_panels.sensor import PlenitudeTotalProductionSensor
-from panel_session import response, runtime, start_entry
+from homeassistant.helpers.update_coordinator import UpdateFailed
+from panel_session import DETAILS, PRODUCTION, response, runtime, start_entry
 from custom_components.plenitude_panels.api import PlenitudeApi, PlenitudeAuthError
 from custom_components.plenitude_panels.config_flow import _entry_data, _schema
 from custom_components.plenitude_panels.recovery import (
@@ -517,6 +518,7 @@ def test_daily_validation_before_session_update(case):
         with patch("custom_components.plenitude_panels.recovery.Store"):
             recovery = ProductionRecovery(None, entry, api)
         recovery.store = SimpleNamespace(async_save=AsyncMock())
+        recovery.store.async_load = AsyncMock(side_effect=lambda: recovery.store.async_save.call_args.args[0])
         recovery.state["days"][DAY.isoformat()] = {
             "samples": samples({"a": 0}), "powers": {"a": 400}, "done": False}
         await recovery.async_sample([], END // 300 + 2, datetime.fromtimestamp(END + 600, UTC))
@@ -524,4 +526,124 @@ def test_daily_validation_before_session_update(case):
         assert not recovery.state["pending"]
         assert not recovery.state["days"][DAY.isoformat()]["done"]
         assert recovery.status == ("waiting_for_aggregate" if case == "zero" else "waiting_for_complete_data")
+    asyncio.run(run())
+
+
+def sample_store(hass, tmp_path):
+    from homeassistant.helpers.storage import Store
+
+    hass.config.config_dir = str(tmp_path)
+    hass.config.path.side_effect = lambda folder, key: str(tmp_path / key)
+    hass.loop = asyncio.get_running_loop()
+    hass.async_add_executor_job = asyncio.to_thread
+    return Store(hass, 1, "test-recovery")
+
+
+def fail_next_write(hass):
+    from homeassistant.util.file import WriteError
+
+    async def fail_once(func, *args):
+        hass.async_add_executor_job = asyncio.to_thread
+        raise WriteError("simulated write failure")
+
+    hass.async_add_executor_job = fail_once
+
+
+def test_unconfirmed_write_never_publishes_or_leaks_into_next_save(tmp_path):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            recovery = coordinator.recovery
+            recovery.store = sample_store(hass, tmp_path)
+            previous = coordinator.sample_id
+            clock.now.return_value += timedelta(minutes=5)
+            await recovery.store.async_save(recovery.state)
+
+            fail_next_write(hass)
+            session.request.side_effect = [response(DETAILS), response(PRODUCTION)]
+            with pytest.raises(UpdateFailed):
+                await coordinator._async_update_data()
+            assert coordinator.sample_id == previous
+            assert recovery.state == await recovery.store.async_load()
+            clock.now.return_value += timedelta(minutes=5)
+            session.request.side_effect = [response(DETAILS), response(PRODUCTION)]
+            await coordinator._async_update_data()
+            restored = ProductionRecovery(hass, entry, coordinator.api)
+            restored.store = sample_store(hass, tmp_path)
+            await restored.async_load()
+            assert str(previous) not in restored.state["days"]["2026-11-03"]["samples"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("midnight", [True, False])
+def test_unconfirmed_automatic_allocation_keeps_live_and_ledger_consistent(tmp_path, midnight):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            recovery = coordinator.recovery
+            recovery.store = sample_store(hass, tmp_path)
+            now = datetime.fromtimestamp(END if midnight else END + 300, UTC)
+            last = END // 300 - 1
+            date_key = DAY.isoformat()
+            recovery.state["days"] = {date_key: {
+                "done": False, "powers": {"a": 0.4},
+                "samples": {str(last - i): {"a": 0} for i in range(1 if midnight else 0, 3)},
+            }}
+            await recovery.store.async_save(recovery.state)
+            data = payload()
+            for row in data["energyProducedConsumed"]:
+                row["energyProduced"] = 0
+            data["energyProducedConsumed"][-1]["energyProduced"] = 90
+            session.request.side_effect = [response(data), response(data)]
+            panels = [{"identifier": "a", "power": 0.4, "instantProductionWh": 0}]
+            recovery._last_attempt = None
+
+            fail_next_write(hass)
+            with pytest.raises(OSError):
+                await recovery.async_sample(panels, int(now.timestamp()) // 300, now)
+            assert recovery.state == await recovery.store.async_load()
+            await recovery.store.async_save(recovery.state)
+            saved = await recovery.store.async_load()
+            assert not saved["totals"] and not saved["pending"]
+            assert not saved["days"][date_key]["done"]
+            recovery._last_attempt = None
+            await recovery.async_sample(panels, int(now.timestamp()) // 300, now)
+            saved = await recovery.store.async_load()
+            assert saved["days"][date_key]["done"]
+            assert str(last) in saved["days"][date_key]["samples"]
+            assert saved["totals"] == {"a": 90} and len(saved["pending"]) == 1
+    asyncio.run(run())
+
+
+def test_failed_window_retains_only_confirmed_readings(tmp_path):
+    async def run():
+        with runtime() as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            recovery = coordinator.recovery
+            recovery.store = sample_store(hass, tmp_path)
+            now = clock.now.return_value
+            window = coordinator.sample_id
+            await recovery.async_sample([{"identifier": "b"}], window, now)
+            panels = [{"identifier": "a", "instantProductionWh": 240},
+                      {"identifier": "b", "instantProductionWh": 120}]
+            await recovery.async_sample(panels, window, now)
+            with patch.object(recovery.store, "async_save", side_effect=OSError):
+                with pytest.raises(OSError):
+                    await recovery.async_sample(panels, window + 1, now + timedelta(minutes=5))
+            await recovery.store.async_save(recovery.state)
+            day = (await recovery.store.async_load())["days"]["2026-11-03"]
+            assert day["samples"] == {str(window - 1): {"a": 10, "b": 10}}
+    asyncio.run(run())
+
+
+def test_shutdown_does_not_queue_an_unconfirmed_window():
+    async def run():
+        with runtime() as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            hass.is_stopping = True
+            recovery = coordinator.recovery
+            recovery.store.async_save.reset_mock()
+            with pytest.raises(OSError):
+                await recovery.async_sample([], coordinator.sample_id + 1, clock.now.return_value)
+            recovery.store.async_save.assert_not_awaited()
     asyncio.run(run())

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.4
+
+### Fixed
+
+- Publish live windows and automatic recoveries only after checking storage. Save the last five minutes and any allocation together at local midnight.
+
 ## 0.12.3
 
 ### Fixed

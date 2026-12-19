@@ -46,6 +46,7 @@ def test_spike_is_capped_before_sensors_and_recovery(nominal):
         with patch("custom_components.plenitude_panels.recovery.Store"):
             recovery = ProductionRecovery(None, entry, None)
         recovery.store = SimpleNamespace(async_save=AsyncMock())
+        recovery.store.async_load = AsyncMock(side_effect=lambda: recovery.store.async_save.call_args.args[0])
         recovery.async_correct_statistics = AsyncMock()
         coordinator.recovery = recovery
         coordinator.data = await coordinator._async_update_locked()

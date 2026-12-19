@@ -176,7 +176,9 @@ class ProductionRecovery:
             self.state["allocations"] = {}
             # Unfinished 0.7 recoveries still contain their original intervals.
             for record in self.state["pending"]:
-                self._remember_allocation(record["day"], str(record["panel"]), record["intervals"])
+                self._remember_allocation(
+                    self.state["allocations"], record["day"], str(record["panel"]), record["intervals"]
+                )
         pod = self.entry.data.get(CONF_POD, "")
         if self.state.get("pod") and pod and self.state["pod"] != pod:
             self.state["days"] = {}
@@ -186,36 +188,53 @@ class ProductionRecovery:
     def total(self, panel: str) -> float:
         return self.state["totals"].get(panel, 0.0)
 
-    def _remember_allocation(self, day: str, panel: str, intervals: dict) -> None:
-        allocations = self.state["allocations"].setdefault(day, {})
+    @staticmethod
+    def _remember_allocation(ledger: dict, day: str, panel: str, intervals: dict) -> None:
+        allocations = ledger.setdefault(day, {})
         allocation = allocations.setdefault(panel, {"total": 0.0, "intervals": {}})
         for stamp, value in intervals.items():
             key = str(stamp)
             allocation["intervals"][key] = allocation["intervals"].get(key, 0) + value
             allocation["total"] += value
 
-    async def async_allocate(self, day: str, allocation: dict, now: datetime) -> None:
-        """Commit totals, per-day allocations and pending statistics together."""
-        before = deepcopy(self.state)
-        try:
-            for panel, intervals in sorted(allocation.items()):
-                if not intervals:
-                    continue
-                target = self.total(panel) + sum(intervals.values())
-                self.state["totals"][panel] = target
-                self.state["last_days"][panel] = day
-                self._remember_allocation(day, panel, intervals)
-                self.state["pending"].append({
-                    "panel": panel, "day": day, "intervals": intervals,
-                    "target": target, "created": now.timestamp(),
-                    "day_bounds": day_bounds(date.fromisoformat(day), dt_util.get_default_time_zone()),
-                })
-            if day in self.state["days"]:
-                self.state["days"][day]["done"] = True
-            await self.store.async_save(self.state)
-        except Exception:
-            self.state = before
-            raise
+    async def async_allocate(
+        self, day: str, allocation: dict, now: datetime, *, sample_days: dict | None = None,
+    ) -> None:
+        """Stage balances and pending corrections without publishing a partial day."""
+        state = self.state.copy()
+        for key in ("totals", "last_days", "pending", "allocations"):
+            state[key] = state[key].copy()
+        if day in state["allocations"]:
+            state["allocations"][day] = deepcopy(state["allocations"][day])
+        for panel, intervals in sorted(allocation.items()):
+            if not intervals:
+                continue
+            target = self.total(panel) + sum(intervals.values())
+            state["totals"][panel] = target
+            state["last_days"][panel] = day
+            self._remember_allocation(state["allocations"], day, panel, intervals)
+            state["pending"].append({
+                "panel": panel, "day": day, "intervals": intervals,
+                "target": target, "created": now.timestamp(),
+                "day_bounds": day_bounds(date.fromisoformat(day), dt_util.get_default_time_zone()),
+            })
+        days = state["days"] = (sample_days if sample_days is not None else state["days"]).copy()
+        if day in days:
+            days[day] = {**days[day], "done": True}
+        if sample_days is None:
+            await self.store.async_save(state)
+        else:
+            await self._async_save_sample(state, day)
+        self.state = state
+
+    async def _async_save_sample(self, state: dict, day: str) -> None:
+        # Store defers writes during shutdown and can log a WriteError without raising.
+        if self.hass is not None and self.hass.is_stopping:
+            raise OSError("Cannot confirm production during shutdown")
+        await self.store.async_save(state)
+        saved = await self.store.async_load()
+        if not saved or saved["days"].get(day) != state["days"][day]:
+            raise OSError("Unconfirmed production sample")
 
     async def async_sample(self, panels: list[dict], sample_id: int, now: datetime) -> None:
         """Persist live samples before exposing any recovered cumulative increase."""
@@ -225,27 +244,21 @@ class ProductionRecovery:
         interval_id = sample_id - 1
         interval_start = datetime.fromtimestamp(interval_id * 300, UTC)
         key = dt_util.as_local(interval_start).date().isoformat()
-        days = self.state["days"]
-        day = days.setdefault(key, {
-            "samples": {}, "powers": {}, "done": key in self.state["allocations"],
-        })
-        values = {}
+        cutoff = (local_day - timedelta(days=7)).isoformat()
+        # Earlier allocations can commit before the coordinator accepts this window.
+        days = {k: v for k, v in self.state["days"].items() if k >= cutoff}
+        day = days[key] = dict(days.get(key, {"done": key in self.state["allocations"]}))
+        powers = day["powers"] = dict(day.get("powers", {}))
+        samples = day["samples"] = dict(day.get("samples", {}))
+        window = str(interval_id)
+        values = samples[window] = dict(samples.get(window, {}))
         for panel in panels:
             identifier = panel["identifier"]
-            power = production(panel.get("instantProductionWh"))
-            values[identifier] = power * FIVE_MINUTE_HOUR_FRACTION if power is not None else None
-            day["powers"][identifier] = panel.get("power")
-        previous = day["samples"].get(str(interval_id))
-        if previous is None:
-            day["samples"][str(interval_id)] = values
-        else:
-            # Match cumulative sensors: accept the first valid value per window,
-            # allowing an initially missing reading to become available later.
-            for identifier, value in values.items():
-                if previous.get(identifier) is None:
-                    previous[identifier] = value
-        cutoff = (local_day - timedelta(days=7)).isoformat()
-        self.state["days"] = {key: value for key, value in days.items() if key >= cutoff}
+            powers[identifier] = panel.get("power")
+            # Keep the first valid reading per window, as the total sensor does.
+            if values.get(identifier) is None:
+                power = production(panel.get("instantProductionWh"))
+                values[identifier] = power * FIVE_MINUTE_HOUR_FRACTION if power is not None else None
         enabled = self.entry.data.get(CONF_RECOVERY_ENABLED, True)
         pod = self.entry.data.get(CONF_POD, "")
         self.status = "disabled" if not enabled else "pod_required" if not pod else "monitoring"
@@ -253,7 +266,7 @@ class ProductionRecovery:
             self._last_attempt is None or now - self._last_attempt >= timedelta(hours=1)
         ):
             self._last_attempt = now
-            for day_key, history in sorted(self.state["days"].items()):
+            for day_key, history in sorted(days.items()):
                 if day_key >= local_day.isoformat() or history["done"]:
                     continue
                 try:
@@ -273,11 +286,17 @@ class ProductionRecovery:
                     self.status = "waiting_for_complete_data"
                     _LOGGER.debug("Production recovery deferred for %s: %s", day_key, err)
                     continue
-                # A later day's authentication failure must not leave an
-                # allocated total visible in memory without its durable ledger.
-                await self.async_allocate(day_key, allocation, now)
+                # Only midnight's final window belongs in the same commit as its day.
+                closing = day_key == key
+                await self.async_allocate(
+                    day_key, allocation, now, sample_days=days if closing else self.state["days"]
+                )
                 self.status = "reconciled"
-        await self.store.async_save(self.state)
+                if closing:
+                    return
+                days[day_key] = self.state["days"][day_key]
+        await self._async_save_sample({**self.state, "days": days}, key)
+        self.state["days"] = days
 
     async def async_correct_statistics(self) -> None:
         """Finish durable pending corrections, even if new recovery is disabled."""

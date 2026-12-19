@@ -95,6 +95,11 @@ used for energy reporting.
 
 ## Missing-production recovery
 
+Automatic sampling stages the changed window and checks the stored day before
+publishing it. A failed write leaves earlier confirmed days intact. At local
+midnight the last window and its allocation share one write. Repeated samples
+can fill missing readings but never replace the first valid value.
+
 The client validates units, finite readings and unique local quarter-hour
 boundaries before accepting session changes. A well-formed partial or empty
 series may refresh the session. Allocation still requires a complete day
