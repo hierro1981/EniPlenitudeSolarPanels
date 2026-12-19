@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.5
+
+### Fixed
+
+- Wait until the next scheduled refresh after one HTTP 406 on an established entry. Require authentication on setup or another unresolved refusal. Renew once on explicit expiry and retry a scheduled initialization transport timeout once.
+- Keep confirmed live readings on a first historical refusal and defer remaining history until the next hourly check.
+
 ## 0.12.4
 
 ### Fixed

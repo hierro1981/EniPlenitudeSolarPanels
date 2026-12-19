@@ -12,7 +12,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import PlenitudeApi, PlenitudeApiError, PlenitudeAuthError
+from .api import (
+    PlenitudeApi,
+    PlenitudeApiError,
+    PlenitudeAuthError,
+    PlenitudeInitTimeoutError,
+    PlenitudeSessionRejectedError,
+)
 from .const import (
     CONF_COOKIE,
     DEFAULT_POLL_INTERVAL,
@@ -44,6 +50,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.entry = entry
         self.api = api
         self._session_initialized = session_initialized
+        self._session_rejected = False
         self._panel_interval = timedelta(minutes=max(MIN_POLL_INTERVAL, poll_interval))
         self._last_panel_update: datetime | None = None
         self.sample_id: int | None = None
@@ -138,6 +145,12 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         async with self._operation_lock:
             return await self._async_update_locked()
 
+    def _record_refusal(self) -> None:
+        """Only an established entry can wait for one scheduled retry."""
+        if self._last_panel_update is None or self._session_rejected:
+            raise ConfigEntryAuthFailed("HTTP 406")
+        self._session_rejected = True
+
     async def _async_update_locked(self) -> dict[str, dict[str, Any]]:
         """Maintain the browser session and retrieve panel data when due."""
         now = datetime.now(UTC)
@@ -152,10 +165,16 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if self._session_initialized:
                 self._session_initialized = False
             else:
-                await self.api.async_initialize_session()
+                try:
+                    await self.api.async_initialize_session()
+                except PlenitudeInitTimeoutError:
+                    if self._last_panel_update is None:
+                        raise
+                    await self.api.async_initialize_session()
 
             if not panel_refresh_due and self.data is not None:
                 await self.recovery.async_correct_statistics()
+                self._session_rejected = False
                 _LOGGER.debug("Plenitude session maintained; panel refresh is not due")
                 return self.data
 
@@ -164,11 +183,18 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             # The API reports energy for a five-minute window. This id makes a
             # repeated refresh in the same window safe for cumulative sensors.
             sample_id = int(now.timestamp() // 300)
-            await self.recovery.async_sample(panels, sample_id, now)
+            history_ok = await self.recovery.async_sample(
+                panels, sample_id, now, on_refusal=self._record_refusal,
+            )
             await self.recovery.async_correct_statistics()
             self._last_panel_update = now
             self.sample_id = sample_id
+            if history_ok:
+                self._session_rejected = False
             return {panel["identifier"]: panel for panel in panels}
+        except PlenitudeSessionRejectedError as err:
+            self._record_refusal()
+            raise UpdateFailed("HTTP 406, retrying at the next scheduled refresh") from err
         except PlenitudeAuthError as err:
             raise ConfigEntryAuthFailed from err
         except OSError as err:

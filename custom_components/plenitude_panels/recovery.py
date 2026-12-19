@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
@@ -13,7 +14,7 @@ from typing import Any
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .api import PlenitudeApiError, PlenitudeAuthError
+from .api import PlenitudeApiError, PlenitudeAuthError, PlenitudeSessionRejectedError
 from .const import (
     CONF_ACCOUNT_ID,
     CONF_POD,
@@ -236,8 +237,12 @@ class ProductionRecovery:
         if not saved or saved["days"].get(day) != state["days"][day]:
             raise OSError("Unconfirmed production sample")
 
-    async def async_sample(self, panels: list[dict], sample_id: int, now: datetime) -> None:
-        """Persist live samples before exposing any recovered cumulative increase."""
+    async def async_sample(
+        self, panels: list[dict], sample_id: int, now: datetime, *,
+        on_refusal: Callable[[], None] | None = None,
+    ) -> bool:
+        """Save the live window and report whether all attempted requests succeeded."""
+        history_ok = True
         local_day = dt_util.as_local(now).date()
         # The instantaneous API describes the *last* five minutes. Its reading
         # at midnight therefore belongs to the previous calendar day.
@@ -280,11 +285,22 @@ class ProductionRecovery:
                         self.status = "waiting_for_aggregate"
                         continue
                     allocation = reconstruct(history["samples"], history["powers"], aggregate)
+                except PlenitudeSessionRejectedError:
+                    if on_refusal is None:
+                        raise
+                    on_refusal()  # May require reauthentication before committing this window.
+                    history_ok = False
+                    self.status = "waiting_for_complete_data"
+                    break
                 except PlenitudeAuthError:
                     raise
-                except (PlenitudeApiError, TimeoutError, TypeError, ValueError) as err:
+                except (PlenitudeApiError, TimeoutError):
+                    history_ok = False
                     self.status = "waiting_for_complete_data"
-                    _LOGGER.debug("Production recovery deferred for %s: %s", day_key, err)
+                    continue
+                except (TypeError, ValueError):
+                    self.status = "waiting_for_complete_data"
+                    _LOGGER.debug("Production recovery deferred for incomplete data")
                     continue
                 # Only midnight's final window belongs in the same commit as its day.
                 closing = day_key == key
@@ -293,10 +309,11 @@ class ProductionRecovery:
                 )
                 self.status = "reconciled"
                 if closing:
-                    return
+                    return history_ok
                 days[day_key] = self.state["days"][day_key]
         await self._async_save_sample({**self.state, "days": days}, key)
         self.state["days"] = days
+        return history_ok
 
     async def async_correct_statistics(self) -> None:
         """Finish durable pending corrections, even if new recovery is disabled."""

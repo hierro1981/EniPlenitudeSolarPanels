@@ -33,7 +33,7 @@ def runtime(**settings):
     """Use real HA coordinator and client logic with isolated I/O and a controlled clock."""
     entry = SimpleNamespace(
         data={**DATA, **settings}, entry_id="test", unique_id="test", async_on_unload=Mock(),
-        state=ConfigEntryState.SETUP_IN_PROGRESS, async_start_reauth_if_available=Mock(),
+        state=ConfigEntryState.SETUP_IN_PROGRESS, async_start_reauth_if_available=Mock(), async_start_reauth=Mock(),
     )
     hass = Mock(data={}, is_stopping=False)
     hass.config.components = set()

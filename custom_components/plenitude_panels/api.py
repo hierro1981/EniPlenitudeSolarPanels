@@ -27,6 +27,10 @@ class PlenitudeApiError(Exception):
     """Base exception for a Plenitude API error."""
 
 
+class PlenitudeInitTimeoutError(PlenitudeApiError):
+    """The browser session initialization request timed out."""
+
+
 class PlenitudeAuthError(PlenitudeApiError):
     """Raised when Plenitude credentials are invalid or expired."""
 
@@ -248,10 +252,12 @@ class PlenitudeApi:
                 updates = self._set_cookie_updates(response)
         except (ValueError, LookupError, TypeError, OverflowError):
             raise PlenitudeApiError(f"Invalid Plenitude {endpoint} response") from None
+        except TimeoutError:
+            if endpoint == "init":
+                raise PlenitudeInitTimeoutError("Plenitude init request timed out") from None
+            raise PlenitudeApiError(f"Plenitude {endpoint} request timed out") from None
         except aiohttp.ClientError:
             raise PlenitudeApiError(f"Unable to read Plenitude {endpoint} response") from None
-        except TimeoutError:
-            raise PlenitudeApiError(f"Plenitude {endpoint} request timed out") from None
         if updates:
             self._apply_cookie_updates(updates)
         return payload
@@ -298,14 +304,23 @@ class PlenitudeApi:
             for key, panel in details.items()
         ]
 
-    async def async_fetch_panels(self) -> list[dict[str, Any]]:
-        """Fetch panel metadata and production, retrying once after session renewal."""
+    async def _fetch_with_renewal(self, fetch):
+        """Renew once for confirmed expiry. A refusal alone never starts renewal."""
         try:
-            return await self._async_fetch_panels_once()
+            return await fetch()
+        except PlenitudeSessionRejectedError:
+            raise
         except PlenitudeAuthError:
-            _LOGGER.debug("Plenitude session rejected; initializing it")
+            _LOGGER.debug("Plenitude session expired; initializing it")
+        try:
             await self.async_initialize_session()
-            return await self._async_fetch_panels_once()
+            return await fetch()
+        except PlenitudeSessionRejectedError as err:
+            raise PlenitudeAuthError("Plenitude session renewal rejected") from err
+
+    async def async_fetch_panels(self) -> list[dict[str, Any]]:
+        """Fetch panel metadata and production."""
+        return await self._fetch_with_renewal(self._async_fetch_panels_once)
 
     async def async_fetch_daily_production(self, pod: str, day: date) -> dict[str, Any]:
         """Fetch the portal's aggregate quarter-hour energy for a completed day."""
@@ -321,14 +336,11 @@ class PlenitudeApi:
             "logHash": self._log_hash(),
             "channel": "PORTAL",
         }
-        for attempt in range(2):
-            try:
-                return await self._json_request(
-                    "GET", url, "aggregate", day=day, params=params,
-                    headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
-                )
-            except PlenitudeAuthError:
-                if attempt:
-                    raise
-                await self.async_initialize_session()
-        raise PlenitudeApiError("Unable to fetch aggregate production")
+
+        async def fetch():
+            return await self._json_request(
+                "GET", url, "aggregate", day=day, params=params,
+                headers={**self._headers(), "referer": f"{BASE_URL}/my-eni/home"},
+            )
+
+        return await self._fetch_with_renewal(fetch)

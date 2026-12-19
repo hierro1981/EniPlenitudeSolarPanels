@@ -21,10 +21,11 @@ from homeassistant.components.recorder.table_managers.states_meta import StatesM
 from homeassistant.components.recorder.statistics import import_statistics, adjust_statistics
 from homeassistant.util import dt as dt_util
 
-from custom_components.plenitude_panels.sensor import PlenitudeTotalProductionSensor
+from custom_components.plenitude_panels.sensor import PlenitudePanelSensor, PlenitudeTotalProductionSensor
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from panel_session import DETAILS, PRODUCTION, response, runtime, start_entry
-from custom_components.plenitude_panels.api import PlenitudeApi, PlenitudeAuthError
+from panel_session import DATA, DETAILS, PRODUCTION, response, runtime, start_entry
+from custom_components.plenitude_panels.api import PlenitudeApi, PlenitudeAuthError, PlenitudeSessionRejectedError
 from custom_components.plenitude_panels.config_flow import _entry_data, _schema
 from custom_components.plenitude_panels.recovery import (
     ProductionRecovery, aggregate_intervals, day_bounds, number, reconstruct,
@@ -368,17 +369,24 @@ def test_live_five_minute_sampling_midnight_and_durable_recovery_replay():
 
 
 @pytest.mark.parametrize("operation", ["async_analyze_recovery", "async_analyze_statistics"])
-def test_manual_analysis_persists_rotation(operation):
+@pytest.mark.parametrize("refusal", [True, False])
+def test_manual_analysis_isolated_from_scheduled_refusals(operation, refusal):
     async def run():
         with runtime(pod="POD") as (hass, entry, session, _):
             coordinator = await start_entry(hass, entry, session)
+            coordinator._session_rejected = not refusal
             hass.config.components = {"recorder"}
-            session.request.side_effect = [
+            session.request.side_effect = None
+            session.request.return_value = (
+                response("timeout", 406, ["GAESA=rejected"]) if refusal else
                 response({"measureUnit": "Wh", "energyProducedConsumed": []}, cookies=["GAESA=manual"])
-            ]
-            with pytest.raises(ValueError):
+            )
+            with pytest.raises(PlenitudeSessionRejectedError if refusal else ValueError):
                 await getattr(coordinator, operation)(date(2020, 1, 1))
-            assert entry.data["cookie"] == "GAESA=manual"
+            assert coordinator._session_rejected == (not refusal)
+            assert session.request.call_count == 1
+            session.get.assert_not_called()
+            assert entry.data["cookie"] == (DATA["cookie"] if refusal else "GAESA=manual")
     asyncio.run(run())
 
 
@@ -646,4 +654,169 @@ def test_shutdown_does_not_queue_an_unconfirmed_window():
             with pytest.raises(OSError):
                 await recovery.async_sample([], coordinator.sample_id + 1, clock.now.return_value)
             recovery.store.async_save.assert_not_awaited()
+    asyncio.run(run())
+
+
+def test_history_refusal_preserves_live_sensor_and_hourly_schedule(tmp_path):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            recovery = coordinator.recovery
+            recovery.store = sample_store(hass, tmp_path)
+            recovery._last_attempt -= timedelta(minutes=55)
+            recovery.state["days"][DAY.isoformat()] = {
+                "samples": samples({"a": 10, "b": 0}), "powers": {"a": 400, "b": 600}, "done": False,
+            }
+            for day in ("2026-11-01", "2026-11-02"):
+                recovery.state["days"][day] = {"samples": {}, "powers": {}, "done": False}
+            data = payload()
+            for row in data["energyProducedConsumed"]:
+                row["energyProduced"] = 0
+            data["energyProducedConsumed"][48]["energyProduced"] = 90
+
+            sensor = PlenitudeTotalProductionSensor(coordinator, entry, "a")
+            sensor.async_write_ha_state = Mock()
+            coordinator._schedule_refresh = Mock()
+            coordinator.async_add_listener(sensor._handle_coordinator_update)
+            coordinator.async_update_listeners()
+            assert sensor.native_value == 10
+            clock.now.return_value += timedelta(minutes=5)
+            session.request.side_effect = [
+                response(DETAILS), response(PRODUCTION), response(data),
+                response("Request timeout", 406), response("Request timeout", 406),
+            ]
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success and sensor.native_value == 20
+            assert coordinator._session_rejected
+            assert session.get.call_count == 1 and session.request.call_count == 4
+            saved = await recovery.store.async_load()
+            assert saved["totals"] == {"b": 60}
+            assert saved["days"]["2026-11-03"]["samples"][str(coordinator.sample_id - 1)] == {"a": 10}
+            assert not saved["days"]["2026-11-01"]["done"]
+            checkpoint = sensor.extra_restore_state_data
+            coordinator.async_update_listeners()
+            assert sensor.native_value == 20
+
+            restored = ProductionRecovery(hass, entry, coordinator.api)
+            restored.store = sample_store(hass, tmp_path)
+            await restored.async_load()
+            restored_coordinator = SimpleNamespace(
+                data=coordinator.data, sample_id=coordinator.sample_id, recovery=restored,
+            )
+            reloaded = PlenitudeTotalProductionSensor(restored_coordinator, entry, "a")
+            reloaded.async_get_last_state = AsyncMock(return_value=None)
+            reloaded.async_get_last_extra_data = AsyncMock(return_value=checkpoint)
+            with patch.object(PlenitudePanelSensor, "async_added_to_hass", AsyncMock()):
+                await reloaded.async_added_to_hass()
+            assert reloaded.native_value == 20
+
+            for minutes in (5, 55):
+                session.reset_mock()
+                clock.now.return_value += timedelta(minutes=minutes)
+                empty = response({"measureUnit": "Wh", "energyProducedConsumed": []})
+                session.request.side_effect = [response(DETAILS), response(PRODUCTION), empty, empty]
+                await coordinator.async_refresh()
+                assert coordinator.last_update_success and not coordinator._session_rejected
+                if minutes == 5:
+                    assert session.request.call_count == 2 and sensor.native_value == 30
+                else:
+                    assert session.request.call_count == 4
+                    assert session.request.call_args_list[2].kwargs["params"]["start-date"].startswith("2026-11-01")
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["first_refresh", "repeated", "transport", "save"])
+def test_history_refusal_escalation_and_failed_save(case, tmp_path):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            recovery = coordinator.recovery
+            recovery.state["days"][DAY.isoformat()] = {"done": False}
+            if case == "first_refresh":
+                coordinator._last_panel_update = None
+            elif case == "transport":
+                coordinator._session_rejected = True
+                clock.now.return_value += timedelta(hours=1)
+                session.request.side_effect = [response(DETAILS), response(PRODUCTION), TimeoutError]
+                assert "a" in await coordinator._async_update_data()
+                assert coordinator._session_rejected
+                assert session.request.call_count == 3
+                session.reset_mock()
+            previous = coordinator.sample_id
+            clock.now.return_value += timedelta(hours=1)
+            recovery.store = sample_store(hass, tmp_path)
+            if case == "save":
+                await recovery.store.async_save(recovery.state)
+                fail_next_write(hass)
+            session.request.side_effect = [response(DETAILS), response(PRODUCTION), response({}, 406), response({}, 406)]
+            if case == "repeated":
+                await coordinator._async_update_data()
+                assert coordinator._session_rejected
+                assert await recovery.store.async_load()
+                clock.now.return_value += timedelta(minutes=5)
+                session.get.return_value = response("request timeout", 406)
+                with pytest.raises(ConfigEntryAuthFailed):
+                    await coordinator._async_update_data()
+            else:
+                with pytest.raises(UpdateFailed if case == "save" else ConfigEntryAuthFailed):
+                    await coordinator._async_update_data()
+                assert coordinator.sample_id == previous
+                if case == "save":
+                    assert coordinator._session_rejected
+                    assert recovery.state == await recovery.store.async_load()
+                    session.get.return_value = response({}, 406)
+                    with pytest.raises(ConfigEntryAuthFailed):
+                        await coordinator._async_update_data()
+            assert session.get.call_count == (2 if case in ("repeated", "save") else 1)
+            assert session.request.call_count == 3
+    asyncio.run(run())
+
+
+def test_auth_refusal_during_setup_cannot_close_a_day_with_unpublished_energy(tmp_path):
+    from custom_components.plenitude_panels import async_setup_entry, DOMAIN
+    from custom_components.plenitude_panels.total_restore import ProductionCheckpoint
+
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            store = sample_store(hass, tmp_path)
+            first = QUARTER // 300
+            day = DAY.isoformat()
+            older = (DAY - timedelta(days=1)).isoformat()
+            powers = {"a": 0.4, "b": 0.4}
+            await store.async_save({
+                "days": {
+                    older: {"done": False},
+                    day: {"done": False, "powers": powers, "samples": {str(first): {"a": 10, "b": 0}}},
+                },
+                "totals": {}, "allocations": {}, "last_days": {}, "pending": [],
+            })
+            details = {"panels": [{"identifier": key, "power": power} for key, power in powers.items()]}
+            production = PRODUCTION + [{"identifier": "b", "instantProductionWh": 0}]
+            empty = {"measureUnit": "Wh", "energyProducedConsumed": []}
+            clock.now.return_value = datetime.fromtimestamp(QUARTER + 600, UTC)
+            with patch("custom_components.plenitude_panels.recovery.Store", return_value=store):
+                session.request.side_effect = [response(details), response(production), response({}, 406), response({}, 406)]
+                with pytest.raises(ConfigEntryAuthFailed):
+                    await async_setup_entry(hass, entry)
+                assert DOMAIN not in hass.data
+                clock.now.return_value += timedelta(minutes=5)
+                session.request.side_effect = [response(details), response(production), response(empty)]
+                assert await async_setup_entry(hass, entry)
+                coordinator = hass.data[DOMAIN][entry.entry_id]
+                total = PlenitudeTotalProductionSensor(coordinator, entry, "a")
+                total.async_get_last_state = AsyncMock(return_value=None)
+                total.async_get_last_extra_data = AsyncMock(return_value=ProductionCheckpoint(10, "Wh", 10, 0, first + 1))
+                with patch.object(PlenitudePanelSensor, "async_added_to_hass", AsyncMock()):
+                    await total.async_added_to_hass()
+                assert total.native_value == 20
+                clock.now.return_value += timedelta(days=1)
+                data = payload()
+                for index, row in enumerate(data["energyProducedConsumed"]):
+                    row["energyProduced"] = 90 if index == 48 else 0
+                session.request.side_effect = [response(details), response(production), response(empty), response(data)]
+                await coordinator._async_update_data()
+                saved = await store.async_load()
+                assert not saved["days"][day]["done"]
+                assert str(first + 1) not in saved["days"][day]["samples"]
+                assert not saved["pending"] and not saved["totals"]
     asyncio.run(run())

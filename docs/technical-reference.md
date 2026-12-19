@@ -52,8 +52,15 @@ the explicit Cookie header. Only the integration applies successful response
 cookie updates; rejected response cookies are not automatically reused.
 Temporary validation sessions are detached without closing HA's shared connector.
 
-When Plenitude rejects the saved browser session, Home Assistant starts a
-reauthentication flow. Capture Cookie and User-Agent from the same successful
+An established entry waits for the next scheduled cycle on its first HTTP 406.
+A history-only refusal stops further history until the hourly check but keeps
+confirmed live readings. A clean cycle clears the refusal. Failed requests and
+storage errors keep it pending. Manual previews do not consume this retry.
+Only a transport timeout during scheduled initialization of an established entry
+gets one immediate retry. A fetch can renew once on explicit expiry.
+
+Setup refusals, repeated refusals and refusals during renewal require
+reauthentication. Capture Cookie and User-Agent from the same successful
 API request after a fresh browser login. Both fields are available in that flow.
 
 HTTP 406 means the server rejected the request; it does not prove the cookie

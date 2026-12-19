@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import voluptuous as vol
-from aiohttp import ClientPayloadError, ClientRequest, DummyCookieJar
+from aiohttp import ClientPayloadError, ClientRequest, DummyCookieJar, ServerTimeoutError
 from yarl import URL
 try:
     from probatio import to_field_list as serialize_schema
@@ -21,6 +21,7 @@ from custom_components.plenitude_panels.api import (
     PlenitudeApi,
     PlenitudeApiError,
     PlenitudeAuthError,
+    PlenitudeInitTimeoutError,
     PlenitudeSessionRejectedError,
 )
 from custom_components.plenitude_panels.config_flow import (
@@ -35,7 +36,7 @@ from custom_components.plenitude_panels.const import DEFAULT_USER_AGENT
 from custom_components.plenitude_panels import async_setup_entry
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
-from panel_session import DATA, DETAILS, response, runtime, start_entry
+from panel_session import DATA, DETAILS, PRODUCTION, response, runtime, start_entry
 
 
 @pytest.mark.parametrize(("ua", "version", "platform", "mobile"), [
@@ -288,7 +289,7 @@ def test_http_status_precedes_error_body(status, error, failure):
     ("{", "application/json", None, PlenitudeApiError),
     ("", "application/json", UnicodeError(), PlenitudeApiError),
     ("", "application/json", ClientPayloadError(), PlenitudeApiError),
-    ("", "application/json", TimeoutError(), PlenitudeApiError),
+    ("", "application/json", TimeoutError(), PlenitudeInitTimeoutError),
 ])
 def test_init_body_boundary(body, mime, failure, error):
     session = Mock()
@@ -396,3 +397,104 @@ def test_panel_join_keeps_wire_types_and_missing_readings(wire, reading):
     assert [p["identifier"] for p in session.request.call_args.kwargs["json"]] == [wire, "01", "B"]
     assert panels == [{"identifier": "1", "instantProductionWh": 120},
                       {"identifier": "01", "instantProductionWh": 0}, {"identifier": "B"}]
+
+
+def refuse(session, endpoint):
+    refused = response("Request timeout", 406, ["GAESA=unsafe-secret"])
+    session.get.return_value = refused if endpoint == "init" else response({})
+    session.request.side_effect = None if endpoint != "production" else [response(DETAILS), refused] * 2
+    session.request.return_value = refused
+
+
+@pytest.mark.parametrize("endpoint", ["init", "details", "production"])
+@pytest.mark.parametrize("phase", ["validation", "setup", "scheduled"])
+def test_one_406_per_cycle(endpoint, phase, caplog):
+    async def run():
+        with runtime() as (hass, entry, session, clock):
+            if phase == "scheduled":
+                coordinator = await start_entry(hass, entry, session)
+                clock.now.return_value += timedelta(minutes=5)
+            refuse(session, endpoint)
+            if phase == "validation":
+                flow = PlenitudePanelsConfigFlow()
+                flow.hass = hass
+                with patch("custom_components.plenitude_panels.config_flow.async_create_clientsession",
+                           return_value=session):
+                    result = await flow.async_step_user(DATA)
+                assert result["errors"] == {"base": "session_rejected"}
+                session.detach.assert_called_once()
+            elif phase == "setup":
+                with pytest.raises(ConfigEntryAuthFailed):
+                    await async_setup_entry(hass, entry)
+            else:
+                with pytest.raises(UpdateFailed, match="406"):
+                    await coordinator._async_update_data()
+                assert coordinator._session_rejected
+            assert session.get.call_count == 1
+            assert session.request.call_count == {"init": 0, "details": 1, "production": 2}[endpoint]
+            hass.config_entries.async_update_entry.assert_not_called()
+            if phase == "scheduled":
+                clock.now.return_value += timedelta(minutes=5)
+                session.reset_mock()
+                refuse(session, "details")
+                with pytest.raises(ConfigEntryAuthFailed):
+                    await coordinator._async_update_data()
+                assert session.get.call_count == session.request.call_count == 1
+    caplog.set_level(logging.DEBUG, logger="custom_components.plenitude_panels")
+    asyncio.run(run())
+    assert "unsafe-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("endpoint,status,refused", [
+    ("init", 401, None), ("details", 200, None), ("aggregate", 403, None),
+    ("details", 401, "retry"), ("aggregate", 403, "renewal"),
+])
+def test_explicit_expiry_renews_only_once_during_fetch(endpoint, status, refused):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            clock.now.return_value += timedelta(hours=1)
+            expired = response({"message": "Jwe SCADUTO"} if status == 200 else {}, status)
+            if refused == "renewal":
+                session.get.side_effect = [response({}), response({}, 406)]
+            if endpoint == "init":
+                session.get.return_value = expired
+            elif endpoint == "details":
+                session.request.side_effect = [expired, response({}, 406) if refused else expired]
+            else:
+                coordinator.recovery.state["days"]["2026-11-02"] = {"done": False}
+                session.request.side_effect = [response(DETAILS), response(PRODUCTION), expired, expired]
+            with pytest.raises(ConfigEntryAuthFailed):
+                await coordinator._async_update_data()
+            assert session.get.call_count == (1 if endpoint == "init" else 2)
+            assert session.request.call_count == {"init": 0, "details": 2, "aggregate": 3 if refused else 4}[endpoint]
+            assert not coordinator._session_rejected
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("panel_due", [True, False])
+@pytest.mark.parametrize("retry", ["succeeds", "timeout", "server_timeout", "socket_timeout"])
+def test_heartbeat_timeout_retry_and_cache(panel_due, retry):
+    async def run():
+        with runtime(poll_interval=15) as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            assert coordinator.update_interval == timedelta(minutes=5)
+            cached = coordinator.data
+            clock.now.return_value += timedelta(minutes=15 if panel_due else 5)
+            coordinator._session_rejected = True
+            session.get.side_effect = (
+                [response("Request timeout")] if retry == "server_timeout"
+                else [ServerTimeoutError if retry == "socket_timeout" else TimeoutError,
+                      response({}) if retry in ("succeeds", "socket_timeout") else TimeoutError]
+            )
+            session.request.side_effect = [response(DETAILS), response(PRODUCTION)]
+            success = retry in ("succeeds", "socket_timeout")
+            if not success and panel_due:
+                with pytest.raises(UpdateFailed):
+                    await coordinator._async_update_data()
+            else:
+                assert (await coordinator._async_update_data() is cached) == (not panel_due)
+            assert session.get.call_count == (1 if retry == "server_timeout" else 2)
+            assert session.request.call_count == (2 if panel_due and success else 0)
+            assert coordinator._session_rejected == (not success)
+    asyncio.run(run())
