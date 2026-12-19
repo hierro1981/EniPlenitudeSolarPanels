@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1
+
+### Fixed
+
+- Validate HTTP status and response data before accepting browser cookie changes. Preserve earlier valid updates across failures and omit cookie names from diagnostics.
+
 ## 0.12.0
 
 ### Changed

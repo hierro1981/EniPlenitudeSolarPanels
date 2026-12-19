@@ -21,6 +21,7 @@ from homeassistant.components.recorder.table_managers.states_meta import StatesM
 from homeassistant.components.recorder.statistics import import_statistics, adjust_statistics
 from homeassistant.util import dt as dt_util
 
+from panel_session import response, runtime, start_entry
 from custom_components.plenitude_panels.api import PlenitudeApi, PlenitudeAuthError
 from custom_components.plenitude_panels.config_flow import _entry_data, _schema
 from custom_components.plenitude_panels.recovery import (
@@ -361,4 +362,19 @@ def test_live_five_minute_sampling_midnight_and_durable_recovery_replay():
             api.async_fetch_daily_production.assert_not_awaited()
             assert restored.status == "disabled"
             assert restored.total("b") == 60
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["async_analyze_recovery", "async_analyze_statistics"])
+def test_manual_analysis_persists_rotation(operation):
+    async def run():
+        with runtime(pod="POD") as (hass, entry, session, _):
+            coordinator = await start_entry(hass, entry, session)
+            hass.config.components = {"recorder"}
+            session.request.side_effect = [
+                response({"measureUnit": "Wh", "energyProducedConsumed": []}, cookies=["GAESA=manual"])
+            ]
+            with pytest.raises(ValueError):
+                await getattr(coordinator, operation)(date(2020, 1, 1))
+            assert entry.data["cookie"] == "GAESA=manual"
     asyncio.run(run())

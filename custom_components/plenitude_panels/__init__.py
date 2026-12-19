@@ -38,11 +38,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryAuthFailed from err
     except PlenitudeApiError as err:
         raise ConfigEntryNotReady from err
-    if api.session_changed:
-        if entry.data.get(CONF_COOKIE) == api.session_source_cookie:
-            updated_data = {**entry.data, **api.session_data}
-            hass.config_entries.async_update_entry(entry, data=updated_data)
-        api.mark_session_persisted()
     coordinator = PlenitudeCoordinator(
         hass,
         entry,
@@ -50,6 +45,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
         session_initialized=True,
     )
+    coordinator.async_persist_session()
     await coordinator.recovery.async_load()
     await coordinator.production_limits.async_load()
     await coordinator.async_config_entry_first_refresh()
