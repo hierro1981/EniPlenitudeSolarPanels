@@ -50,7 +50,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.entry = entry
         self.api = api
         self._session_initialized = session_initialized
-        self._session_rejected = False
+        self._unresolved_refusals = 0
         self._panel_interval = timedelta(minutes=max(MIN_POLL_INTERVAL, poll_interval))
         self._last_panel_update: datetime | None = None
         self.sample_id: int | None = None
@@ -146,10 +146,10 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return await self._async_update_locked()
 
     def _record_refusal(self) -> None:
-        """Only an established entry can wait for one scheduled retry."""
-        if self._last_panel_update is None or self._session_rejected:
+        """Allow two scheduled retries after the first successful panel update."""
+        if self._last_panel_update is None or self._unresolved_refusals >= 2:
             raise ConfigEntryAuthFailed("HTTP 406")
-        self._session_rejected = True
+        self._unresolved_refusals += 1
 
     async def _async_update_locked(self) -> dict[str, dict[str, Any]]:
         """Maintain the browser session and retrieve panel data when due."""
@@ -174,7 +174,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
             if not panel_refresh_due and self.data is not None:
                 await self.recovery.async_correct_statistics()
-                self._session_rejected = False
+                self._unresolved_refusals = 0
                 _LOGGER.debug("Plenitude session maintained; panel refresh is not due")
                 return self.data
 
@@ -190,7 +190,7 @@ class PlenitudeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._last_panel_update = now
             self.sample_id = sample_id
             if history_ok:
-                self._session_rejected = False
+                self._unresolved_refusals = 0
             return {panel["identifier"]: panel for panel in panels}
         except PlenitudeSessionRejectedError as err:
             self._record_refusal()

@@ -429,11 +429,17 @@ def test_one_406_per_cycle(endpoint, phase, caplog):
             else:
                 with pytest.raises(UpdateFailed, match="406"):
                     await coordinator._async_update_data()
-                assert coordinator._session_rejected
+                assert coordinator._unresolved_refusals == 1
             assert session.get.call_count == 1
             assert session.request.call_count == {"init": 0, "details": 1, "production": 2}[endpoint]
             hass.config_entries.async_update_entry.assert_not_called()
             if phase == "scheduled":
+                clock.now.return_value += timedelta(minutes=5)
+                refuse(session, "init")
+                with pytest.raises(UpdateFailed, match="406"):
+                    await coordinator._async_update_data()
+                assert coordinator._unresolved_refusals == 2
+                assert session.get.call_count == 2
                 clock.now.return_value += timedelta(minutes=5)
                 session.reset_mock()
                 refuse(session, "details")
@@ -443,6 +449,26 @@ def test_one_406_per_cycle(endpoint, phase, caplog):
     caplog.set_level(logging.DEBUG, logger="custom_components.plenitude_panels")
     asyncio.run(run())
     assert "unsafe-secret" not in caplog.text
+
+
+def test_two_init_refusals_can_recover_without_reauthentication():
+    async def run():
+        with runtime() as (hass, entry, session, clock):
+            coordinator = await start_entry(hass, entry, session)
+            session.get.side_effect = [
+                response({}, 406), response({}, 406), response({}), response({}, 406),
+            ]
+            session.request.side_effect = [response(DETAILS), response(PRODUCTION)]
+            for success in (False, False, True, False):
+                clock.now.return_value += timedelta(minutes=5)
+                await coordinator.async_refresh()
+                assert coordinator.last_update_success is success
+                if not success:
+                    assert isinstance(coordinator.last_exception, UpdateFailed)
+            assert session.get.call_count == 4
+            assert session.request.call_count == 2
+            hass.config_entries.async_update_entry.assert_not_called()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("endpoint,status,refused", [
@@ -468,7 +494,7 @@ def test_explicit_expiry_renews_only_once_during_fetch(endpoint, status, refused
                 await coordinator._async_update_data()
             assert session.get.call_count == (1 if endpoint == "init" else 2)
             assert session.request.call_count == {"init": 0, "details": 2, "aggregate": 3 if refused else 4}[endpoint]
-            assert not coordinator._session_rejected
+            assert not coordinator._unresolved_refusals
     asyncio.run(run())
 
 
@@ -481,7 +507,7 @@ def test_heartbeat_timeout_retry_and_cache(panel_due, retry):
             assert coordinator.update_interval == timedelta(minutes=5)
             cached = coordinator.data
             clock.now.return_value += timedelta(minutes=15 if panel_due else 5)
-            coordinator._session_rejected = True
+            coordinator._unresolved_refusals = 2
             session.get.side_effect = (
                 [response("Request timeout")] if retry == "server_timeout"
                 else [ServerTimeoutError if retry == "socket_timeout" else TimeoutError,
@@ -496,5 +522,5 @@ def test_heartbeat_timeout_retry_and_cache(panel_due, retry):
                 assert (await coordinator._async_update_data() is cached) == (not panel_due)
             assert session.get.call_count == (1 if retry == "server_timeout" else 2)
             assert session.request.call_count == (2 if panel_due and success else 0)
-            assert coordinator._session_rejected == (not success)
+            assert coordinator._unresolved_refusals == (0 if success else 2)
     asyncio.run(run())

@@ -125,11 +125,12 @@ di lettura dei pannelli più lunghi. Questo non garantisce che il portale la
 mantenga valida indefinitamente. Quando viene richiesta una riautenticazione,
 effettua un nuovo login nel browser e aggiorna insieme Cookie e User-Agent.
 
-Dopo il primo aggiornamento riuscito, un singolo HTTP 406 rinvia il tentativo
-al ciclo programmato successivo. Se riguarda solo lo storico, le letture live
-confermate restano valide e lo storico attende il prossimo controllo orario.
-All’avvio o in caso di un nuovo rifiuto prima di un ciclo riuscito, occorre
-riautenticarsi.
+Dopo il primo aggiornamento riuscito, l'integrazione tollera due rifiuti HTTP 406
+e riprova ai normali intervalli di cinque minuti. Un ciclo riuscito azzera il
+conteggio. Al terzo rifiuto o in caso di rifiuto all'avvio o durante il rinnovo
+dopo una scadenza esplicita, occorre riautenticarsi. Se il rifiuto riguarda solo
+lo storico, le letture live confermate restano valide e lo storico attende il
+prossimo controllo orario.
 
 La sessione HTTP è isolata dall'archivio cookie condiviso di Home Assistant:
 solo l'integrazione applica gli aggiornamenti dei cookie delle risposte riuscite,

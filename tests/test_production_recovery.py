@@ -374,7 +374,7 @@ def test_manual_analysis_isolated_from_scheduled_refusals(operation, refusal):
     async def run():
         with runtime(pod="POD") as (hass, entry, session, _):
             coordinator = await start_entry(hass, entry, session)
-            coordinator._session_rejected = not refusal
+            coordinator._unresolved_refusals = 0 if refusal else 2
             hass.config.components = {"recorder"}
             session.request.side_effect = None
             session.request.return_value = (
@@ -383,7 +383,7 @@ def test_manual_analysis_isolated_from_scheduled_refusals(operation, refusal):
             )
             with pytest.raises(PlenitudeSessionRejectedError if refusal else ValueError):
                 await getattr(coordinator, operation)(date(2020, 1, 1))
-            assert coordinator._session_rejected == (not refusal)
+            assert coordinator._unresolved_refusals == (0 if refusal else 2)
             assert session.request.call_count == 1
             session.get.assert_not_called()
             assert entry.data["cookie"] == (DATA["cookie"] if refusal else "GAESA=manual")
@@ -687,7 +687,7 @@ def test_history_refusal_preserves_live_sensor_and_hourly_schedule(tmp_path):
             ]
             await coordinator.async_refresh()
             assert coordinator.last_update_success and sensor.native_value == 20
-            assert coordinator._session_rejected
+            assert coordinator._unresolved_refusals == 1
             assert session.get.call_count == 1 and session.request.call_count == 4
             saved = await recovery.store.async_load()
             assert saved["totals"] == {"b": 60}
@@ -716,7 +716,7 @@ def test_history_refusal_preserves_live_sensor_and_hourly_schedule(tmp_path):
                 empty = response({"measureUnit": "Wh", "energyProducedConsumed": []})
                 session.request.side_effect = [response(DETAILS), response(PRODUCTION), empty, empty]
                 await coordinator.async_refresh()
-                assert coordinator.last_update_success and not coordinator._session_rejected
+                assert coordinator.last_update_success and not coordinator._unresolved_refusals
                 if minutes == 5:
                     assert session.request.call_count == 2 and sensor.native_value == 30
                 else:
@@ -735,11 +735,11 @@ def test_history_refusal_escalation_and_failed_save(case, tmp_path):
             if case == "first_refresh":
                 coordinator._last_panel_update = None
             elif case == "transport":
-                coordinator._session_rejected = True
+                coordinator._unresolved_refusals = 2
                 clock.now.return_value += timedelta(hours=1)
                 session.request.side_effect = [response(DETAILS), response(PRODUCTION), TimeoutError]
                 assert "a" in await coordinator._async_update_data()
-                assert coordinator._session_rejected
+                assert coordinator._unresolved_refusals == 2
                 assert session.request.call_count == 3
                 session.reset_mock()
             previous = coordinator.sample_id
@@ -751,10 +751,13 @@ def test_history_refusal_escalation_and_failed_save(case, tmp_path):
             session.request.side_effect = [response(DETAILS), response(PRODUCTION), response({}, 406), response({}, 406)]
             if case == "repeated":
                 await coordinator._async_update_data()
-                assert coordinator._session_rejected
+                assert coordinator._unresolved_refusals == 1
                 assert await recovery.store.async_load()
                 clock.now.return_value += timedelta(minutes=5)
                 session.get.return_value = response("request timeout", 406)
+                with pytest.raises(UpdateFailed):
+                    await coordinator._async_update_data()
+                clock.now.return_value += timedelta(minutes=5)
                 with pytest.raises(ConfigEntryAuthFailed):
                     await coordinator._async_update_data()
             else:
@@ -762,12 +765,15 @@ def test_history_refusal_escalation_and_failed_save(case, tmp_path):
                     await coordinator._async_update_data()
                 assert coordinator.sample_id == previous
                 if case == "save":
-                    assert coordinator._session_rejected
+                    assert coordinator._unresolved_refusals == 1
                     assert recovery.state == await recovery.store.async_load()
                     session.get.return_value = response({}, 406)
+                    with pytest.raises(UpdateFailed):
+                        await coordinator._async_update_data()
+                    clock.now.return_value += timedelta(minutes=5)
                     with pytest.raises(ConfigEntryAuthFailed):
                         await coordinator._async_update_data()
-            assert session.get.call_count == (2 if case in ("repeated", "save") else 1)
+            assert session.get.call_count == (3 if case in ("repeated", "save") else 1)
             assert session.request.call_count == 3
     asyncio.run(run())
 
